@@ -59,7 +59,7 @@ def check_lfi_path(path: str) -> None:
         real_path = os.path.realpath(path)
         safe_path = os.path.realpath(SAFE_MEDIA_PATH)
 
-        if not real_path.startswith(safe_path):
+        if os.path.commonpath([real_path, safe_path]) != safe_path:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail="File access is restricted to the safe media directory."
             )

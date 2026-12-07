@@ -38,3 +38,8 @@ All paths are relative to `src/llamafactory/`.
 |---|---|
 | `train/coord_reader.py` | `CoordFourierReader` (Fourier features of the value added to the input embedding of each coordinate token), `CoordFourierOutHead` (Fourier value term added to the coordinate logits), the nested coarse/fine head, and loaders used at inference. |
 | `train/round12_views.py` | Training-only multi-token-prediction heads for later box coordinates (`coord_box_mtp_weight`) and a view-consistency KL term (`coord_view_kl_weight`). |
+
+Security note (2026-12-07): the OpenAI-style API server (`src/llamafactory/api/`) comes from upstream and is not
+used by this repository's pipeline. Two hardening edits were applied to it: the local-file check compares paths with
+`os.path.commonpath` instead of a string prefix, and remote media fetches no longer follow redirects and time out
+after 10 s. Do not expose that server to untrusted clients.
