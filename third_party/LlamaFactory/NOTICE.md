@@ -42,4 +42,5 @@ All paths are relative to `src/llamafactory/`.
 Security note (2026-12-07): the OpenAI-style API server (`src/llamafactory/api/`) comes from upstream and is not
 used by this repository's pipeline. Two hardening edits were applied to it: the local-file check compares paths with
 `os.path.commonpath` instead of a string prefix, and remote media fetches no longer follow redirects and time out
-after 10 s. Do not expose that server to untrusted clients.
+after 10 s. Remote media URLs are now refused unless `API_ALLOW_REMOTE_MEDIA=1` is set, because the upstream URL check is
+open to DNS rebinding (the name is resolved again at fetch time). Do not expose that server to untrusted clients.

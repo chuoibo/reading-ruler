@@ -127,6 +127,8 @@ def _process_request(
                         check_lfi_path(image_url)
                         image_stream = open(image_url, "rb")
                     else:  # web uri
+                        if os.getenv("API_ALLOW_REMOTE_MEDIA", "0") != "1":
+                            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Remote media is disabled.")
                         check_ssrf_url(image_url)
                         image_stream = requests.get(image_url, stream=True, allow_redirects=False, timeout=10).raw
 
@@ -140,6 +142,8 @@ def _process_request(
                         check_lfi_path(video_url)
                         video_stream = video_url
                     else:  # web uri
+                        if os.getenv("API_ALLOW_REMOTE_MEDIA", "0") != "1":
+                            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Remote media is disabled.")
                         check_ssrf_url(video_url)
                         video_stream = requests.get(video_url, stream=True, allow_redirects=False, timeout=10).raw
 
@@ -153,6 +157,8 @@ def _process_request(
                         check_lfi_path(audio_url)
                         audio_stream = audio_url
                     else:  # web uri
+                        if os.getenv("API_ALLOW_REMOTE_MEDIA", "0") != "1":
+                            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Remote media is disabled.")
                         check_ssrf_url(audio_url)
                         audio_stream = requests.get(audio_url, stream=True, allow_redirects=False, timeout=10).raw
 
