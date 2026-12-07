@@ -1,0 +1,84 @@
+{
+ "scores": {
+  "sB@median": 73.81,
+  "sB_s43@median": 74.46,
+  "sB_s44@median": 73.88,
+  "sSoft2@median": 75.17,
+  "sSoft2_s43@median": 75.06,
+  "sSoft2_s44@median": 74.4,
+  "sDual2@median": 76.2,
+  "sDualDup@median": 74.84
+ },
+ "missing": [],
+ "per_recipe": {
+  "sB": {
+   "runs": [
+    73.81,
+    74.46,
+    73.88
+   ],
+   "mean": 74.05,
+   "sd": 0.36,
+   "range": 0.65,
+   "df": 2
+  },
+  "sSoft2": {
+   "runs": [
+    75.17,
+    75.06,
+    74.4
+   ],
+   "mean": 74.88,
+   "sd": 0.42,
+   "range": 0.77,
+   "df": 2
+  },
+  "dual": {
+   "runs": [
+    76.2,
+    74.84
+   ],
+   "mean": 75.52,
+   "sd": 0.96,
+   "range": 1.36,
+   "df": 1
+  }
+ },
+ "pooled_sd": 0.55,
+ "pooled_df": 5,
+ "gaussian_effect_ruler": {
+  "mean": 0.83,
+  "se": 0.45,
+  "t95": [
+   -0.33,
+   1.99
+  ],
+  "t_crit": 2.571
+ },
+ "per_seed": {
+  "sSoft2@median - sB@median": [
+   1.36,
+   0.63,
+   2.06
+  ],
+  "sSoft2_s43@median - sB_s43@median": [
+   0.59,
+   -0.07,
+   1.18
+  ],
+  "sSoft2_s44@median - sB_s44@median": [
+   0.53,
+   -0.14,
+   1.23
+  ]
+ },
+ "churn": {
+  "sB@median vs sB_s43@median": 9.3,
+  "sB@median vs sB_s44@median": 9.7,
+  "sB_s43@median vs sB_s44@median": 10.0,
+  "sSoft2@median vs sSoft2_s43@median": 9.6,
+  "sSoft2@median vs sSoft2_s44@median": 10.5,
+  "sSoft2_s43@median vs sSoft2_s44@median": 9.3,
+  "sDual2@median vs sDualDup@median": 9.4
+ }
+}

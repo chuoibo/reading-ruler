@@ -1,0 +1,2527 @@
+diff -ruN a/src/llamafactory/chat/vllm_engine.py b/src/llamafactory/chat/vllm_engine.py
+--- a/src/llamafactory/chat/vllm_engine.py
++++ b/src/llamafactory/chat/vllm_engine.py
+@@ -224,12 +224,20 @@
+         **input_kwargs,
+     ) -> list["Response"]:
+         final_output = None
++        # With SamplingParams(n>1) the async stream reports each sequence's final
++        # (cumulative) state in whatever yield it finishes on; only collecting the
++        # LAST yield silently drops every sequence that finished earlier. Track the
++        # latest state per sequence index across all yields instead.
++        outputs_by_index: dict[int, Any] = {}
+         generator = await self._generate(messages, system, tools, images, videos, audios, **input_kwargs)
+         async for request_output in generator:
+             final_output = request_output
++            for output in request_output.outputs:
++                outputs_by_index[output.index] = output
+ 
+         results = []
+-        for output in final_output.outputs:
++        for index in sorted(outputs_by_index):
++            output = outputs_by_index[index]
+             results.append(
+                 Response(
+                     response_text=output.text,
+diff -ruN a/src/llamafactory/data/processor/supervised.py b/src/llamafactory/data/processor/supervised.py
+--- a/src/llamafactory/data/processor/supervised.py
++++ b/src/llamafactory/data/processor/supervised.py
+@@ -29,6 +29,41 @@
+ 
+ MAX_SU_SEQ_IDX = 2**32  # maximum sub-sequence index
+ 
++# Answer-exposure screen configuration: the LAST response of a record may wrap ONE span in a pair of U+2063 marks. The
++# marks are removed before encoding (the model never sees them) and the span's tokens become context only (labels
++# IGNORE_INDEX). Records without the mark are encoded exactly as before.
++ANS_MARK = "\u2063"
++
++
++def strip_marked_span(text: str):
++    if ANS_MARK not in text:
++        return text, None
++    s = text.index(ANS_MARK)
++    e = text.index(ANS_MARK, s + 1)
++    clean = text[:s] + text[s + 1 : e] + text[e + 1 :]
++    if ANS_MARK in clean:
++        raise ValueError("answer-mask: more than one marked span in a response")
++    return clean, (s, e - 1)
++
++
++def mask_marked_span(tokenizer, text: str, span: tuple, target_ids: list, target_label: list) -> list:
++    r"""Return a copy of target_label with IGNORE_INDEX on the tokens whose characters overlap span of text (the
++    response content, which the assistant format puts at the start of the target, before <|im_end|>)."""
++    if span[0] >= span[1]:
++        return list(target_label)
++    enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
++    ids, offs = enc["input_ids"], enc["offset_mapping"]
++    m = next(k + 1 for k, (a, b) in enumerate(offs) if b >= span[1])  # tokens needed to cover the span
++    st = next((p for p in range(len(target_ids) - m + 1) if list(target_ids[p : p + m]) == list(ids[:m])), None)
++    if st is None:
++        raise ValueError("answer-mask: response tokens not found in the encoded target")
++    lab = list(target_label)
++    for k in range(m):
++        a, b = offs[k]
++        if a < span[1] and b > span[0]:
++            lab[st + k] = IGNORE_INDEX
++    return lab
++
+ 
+ @dataclass
+ class PackingParams:
+@@ -59,6 +94,10 @@
+         videos: list["VideoInput"],
+         audios: list["AudioInput"],
+     ) -> tuple[list[int], list[int]]:
++        span = None
++        if response and isinstance(response[-1].get("content"), str) and ANS_MARK in response[-1]["content"]:
++            clean, span = strip_marked_span(response[-1]["content"])
++            response = response[:-1] + [{**response[-1], "content": clean}]
+         messages = self.template.mm_plugin.process_messages(prompt + response, images, videos, audios, self.processor)
+         input_ids, labels = self.template.mm_plugin.process_token_ids(
+             [], [], images, videos, audios, self.tokenizer, self.processor
+@@ -92,6 +131,9 @@
+             else:
+                 target_label = target_ids
+ 
++            if span is not None and turn_idx == (0 if self.data_args.mask_history else len(encoded_pairs) - 1):
++                target_label = mask_marked_span(self.tokenizer, clean, span, target_ids, target_label)
++
+             if self.data_args.mask_history:  # reversed sequences
+                 input_ids = source_ids + target_ids + input_ids
+                 labels = source_label + target_label + labels
+diff -ruN a/src/llamafactory/hparams/finetuning_args.py b/src/llamafactory/hparams/finetuning_args.py
+--- a/src/llamafactory/hparams/finetuning_args.py
++++ b/src/llamafactory/hparams/finetuning_args.py
+@@ -524,6 +524,286 @@
+         default=1.0,
+         metadata={"help": "The alpha parameter for EAFT loss to control the power of adaptive weight."},
+     )
++    use_ntl_loss: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "Whether to add the Number Token Loss (NTL) auxiliary term on quantized "
++                "coordinate tokens. Requires a contiguous token block <coord_0>..<coord_1000>."
++            )
++        },
++    )
++    coord_soft_sigma: float = field(
++        default=0.0,
++        metadata={
++            "help": (
++                "If > 0 (requires use_ntl_loss), replace the one-hot CE on coordinate tokens by CE to a Gaussian "
++                "target of this width in bins (annotator-noise-aware labels, ~4-6/1000 measured between agreeing "
++                "VizWiz workers). 0 = off (byte-identical to the plain CE+NTL recipe)."
++            )
++        },
++    )
++    ntl_target_sigma: float = field(
++        default=0.0,
++        metadata={"help": "NTL variant: W1 to a Gaussian target of this width in bins (0 = point mass, original NTL)."},
++    )
++    ntl_rps: bool = field(
++        default=False,
++        metadata={"help": "NTL variant: squared CDF gap (ranked probability score) instead of W1."},
++    )
++    ntl_rps_box_only: bool = field(
++        default=False, metadata={"help": "Score the four box edges against the coordinate CE target with RPS."}
++    )
++    ntl_box_rign_weight: float = field(
++        default=0.0, metadata={"help": "Additional mean Bernoulli log score across box-edge thresholds."}
++    )
++    ntl_x1_window_weight: float = field(
++        default=0.0, metadata={"help": "Additional log score of x1 after uniform integer noise on [-10, 10]."}
++    )
++    ntl_scale_ref: float = field(
++        default=0.0,
++        metadata={"help": "NTL variant: weight each coordinate by ref/side of its target box axis (0 = off)."},
++    )
++    ntl_eiou_weight: float = field(
++        default=0.0,
++        metadata={"help": "CDF-IoU: weight of -log E[IoU] + GIoU penalty computed exactly from the coord CDFs (0 = off)."},
++    )
++    coord_noise_sigma: float = field(
++        default=0.0,
++        metadata={"help": "Noise-channel CE on coord tokens: -log sum_j p(j) K_sigma(y|j) (0 = off)."},
++    )
++    ntl_pyramid: float = field(
++        default=0.0,
++        metadata={"help": "Weight of extra CE on coord mass pooled into 4/16/64-bin blocks (0 = off)."},
++    )
++    coord_grid_weight: float = field(
++        default=0.0,
++        metadata={
++            "help": (
++                "Weight of the grid log-score (0 = off): extra CE on the coord mass projected onto nodes every "
++                "coord_grid_step bins with a triangular kernel, against the target projected the same way "
++                "(DFL-style two-node target). Interior targets only."
++            )
++        },
++    )
++    coord_grid_step: int = field(
++        default=10,
++        metadata={"help": "Node spacing (bins) of the grid log-score."},
++    )
++    coord_grid_box_only: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "Apply the grid log-score only to the first four coordinate targets of each sample (the box), not to "
++                "the click points that follow (71% of the eligible positions in the screen data)."
++            )
++        },
++    )
++    lora_freeze_steps: int = field(
++        default=0,
++        metadata={
++            "help": (
++                "LP-FT for new tokens (0 = off): for the first N optimizer steps every LoRA gradient is zeroed, so only "
++                "the trainable coordinate-token rows learn to read the PRETRAINED features; LoRA joins afterwards. "
++                "Kumar et al. 2022: fine-tuning with a freshly initialised head distorts pretrained features."
++            )
++        },
++    )
++    coord_annot_file: str | None = field(
++        default=None,
++        metadata={
++            "help": (
++                "Annotator-aware ruler targets (requires use_ntl_loss): JSON built by ruler_grounding/data/annot_sidecar.py "
++                "with, per training record, the per-edge gap between the two annotators and their IoU. Box edges get a "
++                "Gaussian target whose width follows that gap; see coord_annot_* and ntl_loss_func."
++            )
++        },
++    )
++    coord_annot_sigma0: float = field(
++        default=2.0,
++        metadata={"help": "Base width (bins) of the annotator-aware target: the annotation canvas quantum."},
++    )
++    coord_annot_kappa: float = field(
++        default=0.75,
++        metadata={"help": "Width per bin of annotator gap: sigma = min(sqrt(sigma0^2 + (kappa * gap)^2), sigma_max)."},
++    )
++    coord_annot_sigma_max: float = field(
++        default=12.0,
++        metadata={"help": "Cap (bins) on the annotator-aware target width."},
++    )
++    coord_annot_beta: float = field(
++        default=0.0,
++        metadata={
++            "help": (
++                "Mass given to the other annotator's edge when the two annotators chose different regions (IoU < 0.5); "
++                "0 = official edge only."
++            )
++        },
++    )
++    coord_annot_point_sigma: float = field(
++        default=5.0,
++        metadata={"help": "Target width (bins) for click-point coordinates under coord_annot_file (0 = one-hot)."},
++    )
++    coord_soft_frame: int = field(
++        default=-1,
++        metadata={
++            "help": (
++                "With coord_soft_sigma: labels within this many ticks of the image frame (0 or 1000) keep a one-hot "
++                "target; only interior labels get the Gaussian width. -1 = off (every coordinate gets coord_soft_sigma)."
++            )
++        },
++    )
++    coord_soft_shape: str = field(
++        default="gauss",
++        metadata={
++            "help": (
++                "Shape of the soft coordinate target (coord_soft_sigma or digit_soft_sigma): 'gauss' = exp(-d^2 / 2 s^2), "
++                "'laplace' = exp(-|d| / s), the shape of the measured inter-annotator edge gap."
++            )
++        },
++    )
++    coord_read_digits: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "Ruler head on a digit reader: the data are DIGIT strings, but the position that predicts the first digit "
++                "of a coordinate number is trained to emit <coord_v> (with the coordinate loss options), the remaining "
++                "digits are not supervised. Decode with eval_arm.py --ruler-digits (the ruler decides, the digits of the "
++                "decision are written into the sequence). Needs the coordinate token block (not CE_ONLY_NO_COORD_BLOCK)."
++            )
++        },
++    )
++    coord_fourier_reader: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "Value reader on the INPUT side of the coordinate tokens: embed(<coord_k>) = row_k + scale * W phi(k), "
++                "phi = Fourier features of k (train/coord_reader.py), W zero-initialised and trained; output rows are "
++                "untouched. Saved as coord_reader.pt next to the adapter; decode with eval_arm.py --coord-reader <file>."
++            )
++        },
++    )
++    coord_reader_scale: float = field(
++        default=0.01,
++        metadata={"help": "Output scale of the coordinate value reader (with Adam, bounds its per-step change)."},
++    )
++    coord_fourier_out_head: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "Value-structured term on the OUTPUT side of the coordinate tokens: logit(<coord_k>) += "
++                "h . (scale * W phi(k)), phi = Fourier features of k, W zero-initialised (train/coord_reader.py, "
++                "CoordFourierOutHead). Saved as coord_out_head.pt next to the adapter."
++            )
++        },
++    )
++    coord_out_head_scale: float = field(
++        default=0.01,
++        metadata={"help": "Scale of the coordinate output head term (with Adam, bounds its per-step change)."},
++    )
++    coord_box_mtp_weight: float = field(
++        default=0.0,
++        metadata={"help": "Round 12 dual SFT: three train-only future-edge classifiers on the state before x1."},
++    )
++    coord_view_kl_weight: float = field(
++        default=0.0,
++        metadata={"help": "Round 12 dual SFT: detached decimal-to-ruler KL on 11 hundred-tick bins at x1."},
++    )
++    coord_nested_head: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "Coarse-conditioned residual on the coordinate logits: k = 10c + f, logit(<coord_k>) += "
++                "scale * w_f . tanh(U rms(h) + E_c), w zero-initialised (train/coord_reader.py, CoordNestedOutHead). "
++                "Saved as coord_nested_head.pt next to the adapter; decode with eval_arm.py --coord-nested-head <file>."
++            )
++        },
++    )
++    coord_nested_rank: int = field(default=128, metadata={"help": "Width of the nested head's hidden layer."})
++    coord_nested_scale: float = field(default=1.0, metadata={"help": "Output scale of the nested head."})
++    coord_text_mask: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "At positions whose target is NOT a coordinate token, remove the coordinate block from the softmax "
++                "(the 1,001 new rows neither compete with the text nor receive push-away gradients there). Decode with "
++                "eval_arm.py --coord-grammar (coordinate tokens allowed only in coordinate slots)."
++            )
++        },
++    )
++    coord_ce_block_only: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "At coordinate positions use cross-entropy only on the mass of the whole coordinate block (that a "
++                "coordinate comes here), not on the target bin; the value is trained by the number token loss alone "
++                "(set ntl_loss_weight). Other positions keep ordinary cross-entropy."
++            )
++        },
++    )
++    digit_soft_sigma: float = field(
++        default=0.0,
++        metadata={
++            "help": (
++                "Digit-arm control (requires use_ntl_loss and CE_ONLY_NO_COORD_BLOCK=1): if > 0, every coordinate number "
++                "after the box key gets a Gaussian target of this width over VALUES, written on its digit string by the "
++                "chain rule (same target as coord_soft_sigma on the coordinate tokens). 0 = one-hot CE."
++            )
++        },
++    )
++    digit_soft_with_coord: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "Dual soft targets: allow digit_soft_sigma together with the coordinate-token block. A record whose "
++                "labels hold no coordinate token (the digit view of a Dual run) gets the digit-tree soft target; a "
++                "token record keeps coord_soft_sigma."
++            )
++        },
++    )
++    coord_row_lr_scale: float = field(
++        default=1.0,
++        metadata={
++            "help": (
++                "Learning-rate multiplier for the trainable new-token rows (PEFT trainable tokens) only; 1 = the same "
++                "rate as the adapter. Needs COORD_TRAINABLE_TOKENS."
++            )
++        },
++    )
++    coord_row_smooth_sigma: float = field(
++        default=0.0,
++        metadata={
++            "help": (
++                "Kernel-tied coordinate rows (0 = off): the gradient of the trainable coordinate-token rows is smoothed "
++                "along the bin axis with a row-normalised Gaussian of this width (in bins), so a target at bin y also "
++                "teaches bins y +- few. Needs COORD_TRAINABLE_TOKENS (PEFT trainable tokens)."
++            )
++        },
++    )
++    ntl_loss_weight: float = field(
++        default=1.0,
++        metadata={
++            "help": (
++                "Weight lambda of the NTL term added to cross-entropy (total = CE + lambda * NTL). "
++                "NTL is the mean per-coordinate normalized error (O(1), same scale as per-token CE), "
++                "so lambda ~ 1 is a balanced start; sweep 0.5/1/2 on val mIoU."
++            )
++        },
++    )
++    ntl_coord_token_prefix: str = field(
++        default="<coord_",
++        metadata={"help": "Prefix of the quantized coordinate tokens; ids <prefix>0..<prefix>1000 must be contiguous."},
++    )
++    train_only_new_token_embeddings: bool = field(
++        default=False,
++        metadata={
++            "help": (
++                "When resize_vocab is on, restrict embedding gradients to the new coordinate token "
++                "rows only (freezes all original rows) to prevent forgetting of the language/reasoning "
++                "distribution. Requires the <coord_0>..<coord_1000> block."
++            )
++        },
++    )
+     freeze_vision_tower: bool = field(
+         default=True,
+         metadata={"help": "Whether ot not to freeze the vision tower in MLLM training."},
+diff -ruN a/src/llamafactory/hparams/model_args.py b/src/llamafactory/hparams/model_args.py
+--- a/src/llamafactory/hparams/model_args.py
++++ b/src/llamafactory/hparams/model_args.py
+@@ -90,18 +90,42 @@
+             )
+         },
+     )
+-    init_special_tokens: Literal["noise_init", "desc_init", "desc_init_w_noise"] = field(
++    init_special_tokens: Literal[
++        "noise_init", "desc_init", "desc_init_w_noise", "gaussian_init", "desc_init_ordinal", "file_init"
++    ] = field(
+         default="noise_init",
+         metadata={
+             "help": (
+                 "Initialization method for new special tokens: "
+-                "'noise_init' (default, random noise around mean), "
++                "'noise_init' (default, random noise around the old-vocabulary mean), "
+                 "'desc_init' (semantic initialization from descriptions), "
+-                "'desc_init_w_noise' (semantic + random noise). "
++                "'desc_init_w_noise' (semantic + random noise), "
++                "'gaussian_init' (pure N(0, sigma^2), no centroid -- the arm PaliGemma reports as better). "
++                "'desc_init_ordinal' (desc_init + a small sinusoidal component of the token's number: ordered, no "
++                "collisions between values that share digits). "
+                 "Note: 'desc_init' methods require new_special_tokens_config."
+             )
+         },
+     )
++    init_special_tokens_file: str | None = field(
++        default=None,
++        metadata={
++            "help": (
++                "For init_special_tokens='file_init': torch file with the rows of the numbered new tokens "
++                "(tensor [N, dim], row k for the token numbered k, or a dict with 'rows' and 'values'). "
++                "Written on top of desc_init. Needs new_special_tokens_config."
++            )
++        },
++    )
++    init_special_tokens_sigma: float = field(
++        default=0.02,
++        metadata={
++            "help": (
++                "Standard deviation for 'gaussian_init'. Defaults to 0.02, the value used by "
++                "PaliGemma. Use 0.015 to match the per-element std of Qwen3.5-2B's pretrained rows."
++            )
++        },
++    )
+     model_revision: str = field(
+         default="main",
+         metadata={"help": "The specific model version to use (can be a branch name, tag name or commit id)."},
+@@ -263,7 +287,7 @@
+             self._special_token_descriptions = None
+ 
+         # Validate init method
+-        if self.init_special_tokens in ["desc_init", "desc_init_w_noise"]:
++        if self.init_special_tokens in ["desc_init", "desc_init_w_noise", "desc_init_ordinal", "file_init"]:
+             if self._special_token_descriptions is None:
+                 logger.warning_rank0(
+                     f"init_special_tokens='{self.init_special_tokens}' requires new_special_tokens_config. "
+diff -ruN a/src/llamafactory/model/adapter.py b/src/llamafactory/model/adapter.py
+--- a/src/llamafactory/model/adapter.py
++++ b/src/llamafactory/model/adapter.py
+@@ -12,6 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import os
+ import re
+ from typing import TYPE_CHECKING
+ 
+@@ -220,7 +221,14 @@
+         ):
+             raise ValueError("DoRA is not compatible with PTQ-quantized models.")
+ 
+-        if model_args.resize_vocab and finetuning_args.additional_target is None:
++        coord_rows = None
++        if os.environ.get("COORD_TRAINABLE_TOKENS"):
++            # Memory (2026-11-30): train ONLY the coord rows of embed_tokens / lm_head via PEFT trainable tokens instead
++            # of full modules_to_save + a grad mask (train_only_new_token_embeddings). Equivalent update (other rows
++            # had zero grad), but no full-vocab grads / Adam states (~10 GB) -> fits a 24 GB card.
++            lo, hi = (int(x) for x in os.environ["COORD_TRAINABLE_TOKENS"].split(","))
++            coord_rows = list(range(lo, hi + 1))
++        if coord_rows is None and model_args.resize_vocab and finetuning_args.additional_target is None:
+             input_embeddings = model.get_input_embeddings()
+             output_embeddings = model.get_output_embeddings()
+             module_names = set()
+@@ -241,6 +249,11 @@
+                 "use_dora": finetuning_args.use_dora,
+                 "modules_to_save": finetuning_args.additional_target,
+             }
++            if coord_rows is not None:
++                emb = {n.split(".")[-1] for n, m in model.named_modules() if m is model.get_input_embeddings()}
++                out = {n.split(".")[-1] for n, m in model.named_modules() if m is model.get_output_embeddings()}
++                peft_kwargs["trainable_token_indices"] = {k: coord_rows for k in sorted(emb | out)}
++                logger.warning_rank0(f"Coord-row trainable tokens on {sorted(emb | out)}: {len(coord_rows)} rows.")
+         elif finetuning_args.finetuning_type == "oft":
+             peft_kwargs = {
+                 "r": finetuning_args.oft_rank,
+diff -ruN a/src/llamafactory/model/model_utils/checkpointing.py b/src/llamafactory/model/model_utils/checkpointing.py
+--- a/src/llamafactory/model/model_utils/checkpointing.py
++++ b/src/llamafactory/model/model_utils/checkpointing.py
+@@ -82,13 +82,11 @@
+ 
+     @wraps(gradient_checkpointing_func, assigned=WRAPPER_ASSIGNMENTS + ("__self__",))
+     def custom_gradient_checkpointing_func(func: Callable, *args: Union["torch.Tensor", Any], **kwargs):
+-        if isinstance(func, partial):
+-            module: torch.nn.Module = func.func.__self__
+-        else:
+-            module: torch.nn.Module = func.__self__
++        inner = func.func if isinstance(func, partial) else func
++        module = getattr(inner, "__self__", None)  # newer transformers pass a plain closure (no bound module)
+ 
+         has_grad = False
+-        if any(param.requires_grad for param in module.parameters()):
++        if module is None or any(param.requires_grad for param in module.parameters()):
+             has_grad = True
+             for arg in args:
+                 if torch.is_tensor(arg) and torch.is_floating_point(arg):
+@@ -107,6 +105,7 @@
+     self: "PreTrainedModel",
+     gradient_checkpointing_kwargs: Optional[dict[str, Any]] = None,
+     use_unsloth_gc: bool = False,
++    **_ignored: Any,  # newer transformers pass extra kwargs (e.g. every_n_layers); not used by this patch
+ ) -> None:
+     r"""Activates gradient checkpointing for the current model.
+ 
+diff -ruN a/src/llamafactory/model/model_utils/embedding.py b/src/llamafactory/model/model_utils/embedding.py
+--- a/src/llamafactory/model/model_utils/embedding.py
++++ b/src/llamafactory/model/model_utils/embedding.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+ 
+ import math
++import os
+ from contextlib import nullcontext
+ from typing import TYPE_CHECKING, Optional
+ 
+@@ -45,6 +46,46 @@
+     embed_weight[-num_new_tokens:] = avg_weight + noise_weight
+ 
+ 
++def _gaussian_initialization(
++    embed_weight: "torch.Tensor",
++    num_new_tokens: int,
++    sigma: float = 0.02,
++    token_ids: Optional[list[int]] = None,
++) -> None:
++    """Initialize new token embeddings with pure Gaussian noise, with no mean offset.
++
++    This is the initialization PaliGemma (Beyer et al., 2024) reports as the *better* of the two
++    they compare when adding a block of location tokens to a pretrained LM: small Gaussian noise
++    (sigma = 0.02). Their other arm -- "matching the average of the pretrained embeddings plus
++    small noise" -- is what ``_noisy_mean_initialization`` already implements, and is the arm they
++    find loses after ~1k steps despite a better initial perplexity.
++
++    The distinction is the centroid term, not the noise: this function writes N(0, sigma^2) rows,
++    so the block starts spread around the origin rather than clustered around the old vocabulary's
++    mean. Reference scale on Qwen3.5-2B: the pretrained rows have per-element std 0.0150 and mean
++    row norm 0.676, so sigma = 0.02 yields rows about 34% longer than a typical pretrained row.
++    Pass sigma = 0.015 instead for a scale-matched variant.
++
++    Args:
++        embed_weight: The embedding weight matrix to initialize (shape: [vocab_size, embedding_dim])
++        num_new_tokens: Number of new tokens added at the end of the embedding matrix
++        sigma: Standard deviation of the Gaussian. Defaults to PaliGemma's 0.02.
++        token_ids: Explicit rows to initialise. REQUIRED for correctness whenever the new tokens do
++            not all land at the end of the matrix. A resize only appends the ids the tokeniser did
++            not already have: on Qwen3.5-0.8B, adding the 1001 <coord_k> tokens grows the matrix by
++            768 because 233 of them fall on pre-existing reserved rows. Writing ``[-num_new:]`` would
++            leave those 233 carrying their base-model values -- the same offset-vs-id bug that
++            corrupted desc_init in 2026-07. Pass the ids and every coordinate row is written alike.
++    """
++    if token_ids:
++        rows = torch.tensor(sorted(set(token_ids)), dtype=torch.long, device=embed_weight.device)
++        embed_weight[rows] = torch.randn(
++            len(rows), embed_weight.size(1), dtype=embed_weight.dtype, device=embed_weight.device
++        ) * sigma
++    else:
++        embed_weight[-num_new_tokens:].normal_(mean=0.0, std=sigma)
++
++
+ def _description_based_initialization(
+     embed_weight: "torch.Tensor",
+     num_new_tokens: int,
+@@ -78,7 +119,26 @@
+     """
+     embedding_dim = embed_weight.size(1)
+ 
+-    for i, desc in enumerate(descriptions.values()):
++    # Resolve each description key to its actual token id. Never index rows as
++    # `[-num_new_tokens + i]`: models like Qwen ship with a pre-padded vocab
++    # (embedding rows > len(tokenizer)), so resize may create FEWER rows than
++    # len(descriptions). Position-based indexing then (a) lands descriptions on
++    # the wrong new tokens and (b) wraps around to positive indices, silently
++    # overwriting the embeddings of existing low-id tokens.
++    added_vocab_ids = {
++        token_id
++        for token_id in (tokenizer.convert_tokens_to_ids(tok_str) for tok_str in descriptions.keys())
++        if token_id is not None
++    }
++    # Description texts must be embedded with pre-existing tokens only.
++    snapshot_embedding = embed_weight.detach().clone()
++
++    for i, (tok_str, desc) in enumerate(descriptions.items()):
++        token_id = tokenizer.convert_tokens_to_ids(tok_str)
++        if token_id is None or token_id < 0 or token_id >= embed_weight.size(0):
++            logger.warning_rank0(f"Token {tok_str!r} not found in tokenizer; skipping its initialization.")
++            continue
++
+         # Tokenize description text
+         tokens = tokenizer(desc, return_tensors="pt", add_special_tokens=False)
+ 
+@@ -88,27 +148,106 @@
+             device = embed_weight.device
+             token_ids = token_ids.to(device)
+ 
+-            # Filter out new tokens (they don't have valid embeddings yet)
+-            valid_token_ids = token_ids[token_ids < (len(tokenizer) - num_new_tokens)]
++            # Filter out the new tokens themselves (they don't have valid embeddings yet)
++            valid_token_ids = torch.tensor(
++                [tid for tid in token_ids.tolist() if tid not in added_vocab_ids], device=device, dtype=torch.long
++            )
+ 
+             if len(valid_token_ids) == 0:
+                 # Fallback: use mean of all existing embeddings
+                 logger.warning_rank0(
+-                    f"Description for token {i + 1}/{num_new_tokens} contains no valid tokens. "
++                    f"Description for token {i + 1}/{len(descriptions)} contains no valid tokens. "
+                     "Using mean of existing embeddings."
+                 )
+-                base_embedding = embed_weight[:-num_new_tokens].mean(dim=0)
++                base_embedding = snapshot_embedding[: -num_new_tokens if num_new_tokens > 0 else None].mean(dim=0)
+             else:
+-                # Get embeddings of description tokens and average them
+-                token_embeds = model.get_input_embeddings()(valid_token_ids)
+-                base_embedding = token_embeds.mean(dim=0)
++                # Average the PRE-INIT embeddings of the description tokens (snapshot avoids
++                # cascading reads of rows this loop has already written).
++                base_embedding = snapshot_embedding[valid_token_ids].mean(dim=0)
+ 
+             # Add noise if requested (ensure correct device and dtype)
+             if add_noise:
+                 noise = torch.randn_like(base_embedding) * (1.0 / math.sqrt(embedding_dim))
+-                embed_weight[-num_new_tokens + i] = base_embedding + noise
++                embed_weight[token_id] = base_embedding + noise
+             else:
+-                embed_weight[-num_new_tokens + i] = base_embedding
++                embed_weight[token_id] = base_embedding
++
++
++def _add_ordinal_component(
++    embed_weight: "torch.Tensor",
++    descriptions: dict[str, str],
++    tokenizer: "PreTrainedTokenizer",
++    eps: float = 0.15,
++    n_freq: int = 16,
++    seed: int = 0,
++) -> None:
++    r"""Make numbered tokens (<name_k>) ordered and collision-free (2026-12-03).
++
++    The mean of the digit embeddings of "k" is a bag of digits: 437, 473 and 734 get the same vector, as do 2, 22 and
++    222 (266 distinct vectors for the 1,001 coordinate values). This adds eps * (mean row norm) * unit(Phi(k) P) to
++    every row, with Phi(k) sin/cos features of k (periods geometric from 2000 down to 8 bins) and P a fixed random
++    projection (seeded): neighbouring values get neighbouring vectors, far values get distinct ones, and the rows stay
++    within eps of the description-based init.
++    """
++    import re
++
++    ks, ids = [], []
++    for tok_str in descriptions:
++        m = re.fullmatch(r"<[A-Za-z_]+?_?(\d+)>", tok_str)
++        tid = tokenizer.convert_tokens_to_ids(tok_str)
++        if m and tid is not None and 0 <= tid < embed_weight.size(0):
++            ks.append(int(m.group(1)))
++            ids.append(tid)
++    if not ids:
++        logger.warning_rank0("desc_init_ordinal: no numbered tokens found; nothing added.")
++        return
++    k = torch.tensor(ks, dtype=torch.float64)
++    periods = torch.logspace(math.log10(2000.0), math.log10(8.0), n_freq, dtype=torch.float64)
++    ang = 2 * math.pi * k[:, None] / periods[None, :]
++    phi = torch.cat([ang.sin(), ang.cos()], dim=1) / math.sqrt(n_freq)  # unit-norm rows
++    gen = torch.Generator().manual_seed(seed)
++    proj = torch.randn(2 * n_freq, embed_weight.size(1), generator=gen, dtype=torch.float64) / math.sqrt(embed_weight.size(1))
++    add = phi @ proj
++    add = add / add.norm(dim=-1, keepdim=True)
++    rows = torch.tensor(ids, dtype=torch.long, device=embed_weight.device)
++    ref = embed_weight[rows].float().norm(dim=-1).mean().item()
++    embed_weight[rows] += (eps * ref * add).to(device=embed_weight.device, dtype=embed_weight.dtype)
++    logger.info_rank0(f"desc_init_ordinal: added an ordinal component (eps={eps}, {n_freq} periods) to {len(ids)} rows.")
++
++
++def _rows_from_file(
++    embed_weight: "torch.Tensor",
++    descriptions: dict[str, str],
++    tokenizer: "PreTrainedTokenizer",
++    path: str,
++) -> None:
++    r"""Write precomputed rows onto numbered tokens (<name_k>) (2026-12-04, new-token initialisation study).
++
++    ``path`` is a torch file holding either a tensor [N, dim] (row k belongs to the token numbered k) or a dict with
++    "rows" [N, dim] and optionally "values" (the number of each row). Lets any initialisation computed offline (rows
++    aligned to the pretrained digit read-out, an ordered basis, rows of another run) enter the same training recipe.
++    Tokens whose number is not in the file keep the description-based start written before this call.
++    """
++    import hashlib
++    import re
++
++    blob = torch.load(path, map_location="cpu", weights_only=True)
++    rows = blob["rows"] if isinstance(blob, dict) else blob
++    values = list(blob["values"]) if isinstance(blob, dict) and "values" in blob else list(range(rows.size(0)))
++    if rows.dim() != 2 or rows.size(1) != embed_weight.size(1) or len(values) != rows.size(0):
++        raise ValueError(f"file_init: {path} holds {tuple(rows.shape)} rows for {len(values)} values; dim must be {embed_weight.size(1)}.")
++    at = {int(v): i for i, v in enumerate(values)}
++    n = 0
++    for tok_str in descriptions:
++        m = re.fullmatch(r"<[A-Za-z_]+?_?(\d+)>", tok_str)
++        tid = tokenizer.convert_tokens_to_ids(tok_str)
++        if m and tid is not None and 0 <= tid < embed_weight.size(0) and int(m.group(1)) in at:
++            embed_weight[tid] = rows[at[int(m.group(1))]].to(device=embed_weight.device, dtype=embed_weight.dtype)
++            n += 1
++    if n == 0:
++        raise ValueError(f"file_init: no numbered token of the config matched a row of {path}.")
++    sha = hashlib.sha256(rows.float().numpy().tobytes()).hexdigest()[:12]
++    logger.info_rank0(f"file_init: wrote {n} rows from {path} (sha256 {sha}, mean norm {rows.float().norm(dim=-1).mean():.4f}).")
+ 
+ 
+ def _initialize_embeddings(
+@@ -118,6 +257,8 @@
+     new_special_tokens_config: Optional[dict],
+     tokenizer: "PreTrainedTokenizer",
+     model: "PreTrainedModel",
++    sigma: float = 0.02,
++    init_file: Optional[str] = None,
+ ) -> None:
+     """Single source of truth for embedding initialization.
+ 
+@@ -136,11 +277,40 @@
+         _description_based_initialization(
+             embed_weight, num_new_tokens, new_special_tokens_config, tokenizer, model, add_noise=False
+         )
++    elif init_method == "desc_init_ordinal" and new_special_tokens_config:
++        logger.info_rank0("Using desc_init + ordinal component (desc_init_ordinal) for new special tokens")
++        _description_based_initialization(
++            embed_weight, num_new_tokens, new_special_tokens_config, tokenizer, model, add_noise=False
++        )
++        _add_ordinal_component(
++            embed_weight, new_special_tokens_config, tokenizer, eps=float(os.environ.get("COORD_INIT_ORDINAL_EPS", "0.15"))
++        )
++    elif init_method == "file_init" and new_special_tokens_config:
++        if not init_file:
++            raise ValueError("init_special_tokens='file_init' needs init_special_tokens_file.")
++        logger.info_rank0("Using rows from a file (file_init) on top of desc_init for new special tokens")
++        _description_based_initialization(
++            embed_weight, num_new_tokens, new_special_tokens_config, tokenizer, model, add_noise=False
++        )
++        _rows_from_file(embed_weight, new_special_tokens_config, tokenizer, init_file)
+     elif init_method == "desc_init_w_noise" and new_special_tokens_config:
+         logger.info_rank0("Using semantic initialization with noise (desc_init_w_noise) for new special tokens")
+         _description_based_initialization(
+             embed_weight, num_new_tokens, new_special_tokens_config, tokenizer, model, add_noise=True
+         )
++    elif init_method == "gaussian_init":
++        # Resolve the rows by TOKEN ID, not by tail offset: a resize only appends the ids the
++        # tokeniser lacked, so some of the new tokens can land on pre-existing reserved rows.
++        ids = None
++        if new_special_tokens_config:
++            ids = [i for i in (tokenizer.convert_tokens_to_ids(t) for t in new_special_tokens_config)
++                   if i is not None and 0 <= i < embed_weight.size(0)]
++        logger.info_rank0(
++            f"Using pure Gaussian initialization (gaussian_init, sigma={sigma}) for "
++            f"{len(ids) if ids else num_new_tokens} rows addressed by "
++            f"{'token id' if ids else 'tail offset'}; no centroid offset is applied"
++        )
++        _gaussian_initialization(embed_weight, num_new_tokens, sigma=sigma, token_ids=ids)
+     else:
+         if init_method != "noise_init":
+             logger.warning_rank0(
+@@ -155,6 +325,8 @@
+     tokenizer: "PreTrainedTokenizer",
+     new_special_tokens_config: Optional[dict] = None,
+     init_special_tokens: str = "noise_init",
++    init_special_tokens_sigma: float = 0.02,
++    init_special_tokens_file: Optional[str] = None,
+ ) -> None:
+     r"""Resize token embeddings and initialize new tokens.
+ 
+@@ -201,6 +373,8 @@
+                 new_special_tokens_config,
+                 tokenizer,
+                 model,
++                sigma=init_special_tokens_sigma,
++                init_file=init_special_tokens_file,
+             )
+ 
+             # Initialize output embeddings if not tied
+@@ -212,6 +386,8 @@
+                     new_special_tokens_config,
+                     tokenizer,
+                     model,
++                    sigma=init_special_tokens_sigma,
++                    init_file=init_special_tokens_file,
+                 )
+ 
+         model.config.vocab_size = new_embedding_size
+diff -ruN a/src/llamafactory/model/patcher.py b/src/llamafactory/model/patcher.py
+--- a/src/llamafactory/model/patcher.py
++++ b/src/llamafactory/model/patcher.py
+@@ -326,6 +326,31 @@
+     configure_visual_model(config)
+     configure_kv_cache(config, model_args, is_trainable)
+ 
++    # Multimodal configs (e.g. Qwen3.5-VL / Qwen3_5Config) keep vocab_size under text_config. PEFT's
++    # save-time "was the embedding resized?" check reads config.vocab_size at the top level (and on a
++    # freshly reloaded base config), which raises AttributeError and aborts saving when resize_vocab is
++    # used. Expose a top-level vocab_size (instance value if set, else text_config's) with a working
++    # setter so both the live and reloaded configs resolve it. Only touches configs that nest it.
++    _text_config = getattr(config, "text_config", None)
++    if _text_config is not None and getattr(_text_config, "vocab_size", None) is not None:
++        _cfg_cls = type(config)
++        if not isinstance(_cfg_cls.__dict__.get("vocab_size", None), property):
++
++            def _lf_get_vocab_size(self):
++                v = self.__dict__.get("vocab_size", None)
++                if v is not None:
++                    return v
++                tc = getattr(self, "text_config", None)
++                return getattr(tc, "vocab_size", None) if tc is not None else None
++
++            def _lf_set_vocab_size(self, value):
++                self.__dict__["vocab_size"] = value
++
++            try:
++                _cfg_cls.vocab_size = property(_lf_get_vocab_size, _lf_set_vocab_size)
++            except (TypeError, AttributeError):
++                pass
++
+     if getattr(config, "model_type", None) == "qwen":
+         setattr(config, "use_flash_attn", model_args.flash_attn == "fa2")
+         for dtype_name, dtype in [("fp16", torch.float16), ("bf16", torch.bfloat16), ("fp32", torch.float32)]:
+@@ -402,6 +427,8 @@
+             tokenizer,
+             new_special_tokens_config=getattr(model_args, "_special_token_descriptions", None),
+             init_special_tokens=model_args.init_special_tokens,
++            init_special_tokens_sigma=getattr(model_args, "init_special_tokens_sigma", 0.02),
++            init_special_tokens_file=getattr(model_args, "init_special_tokens_file", None),
+         )
+ 
+     if is_trainable:
+diff -ruN a/src/llamafactory/train/callbacks.py b/src/llamafactory/train/callbacks.py
+--- a/src/llamafactory/train/callbacks.py
++++ b/src/llamafactory/train/callbacks.py
+@@ -169,6 +169,60 @@
+                 setattr(model.peft_config["default"], "init_lora_weights", init_lora_weights)
+ 
+ 
++class CoordEmbeddingGradMaskCallback(TrainerCallback):
++    r"""Restrict (tied) embedding gradients to the new coordinate-token rows only.
++
++    With ``resize_vocab`` + LoRA ``modules_to_save``, the whole embedding/LM-head becomes a
++    fully trainable matrix, so gradient from the tied output head reaches every row and can
++    drift the language/reasoning distribution on a small dataset (forgetting). This callback
++    registers a backward hook that zeros the gradient of all rows outside ``[coord_lo,
++    coord_hi]`` on each trainable embedding-shaped parameter, so only the 1001 coordinate
++    rows learn while the original tokens stay frozen.
++    """
++
++    def __init__(self, coord_lo: int, coord_hi: int) -> None:
++        self.coord_lo = coord_lo
++        self.coord_hi = coord_hi
++        self._handles: list[Any] = []
++        self._masks: dict[int, "torch.Tensor"] = {}
++
++    def _make_hook(self):
++        lo, hi, masks = self.coord_lo, self.coord_hi, self._masks
++
++        def hook(grad: "torch.Tensor") -> "torch.Tensor":
++            key = grad.shape[0]
++            mask = masks.get(key)
++            if mask is None:
++                mask = torch.zeros(key, 1, device=grad.device, dtype=grad.dtype)
++                mask[lo : hi + 1] = 1.0
++                masks[key] = mask
++            return grad * mask.to(grad.device, grad.dtype)
++
++        return hook
++
++    @override
++    def on_train_begin(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
++        model = kwargs.get("model")
++        if model is None:
++            return
++        hooked = 0
++        for name, param in model.named_parameters():
++            if not param.requires_grad or param.dim() != 2:
++                continue
++            if "embed_tokens" in name or "lm_head" in name:
++                self._handles.append(param.register_hook(self._make_hook()))
++                hooked += 1
++                logger.info_rank0(f"Grad-mask on '{name}' (shape {tuple(param.shape)}); rows [{self.coord_lo},{self.coord_hi}] trainable.")
++        if hooked == 0:
++            logger.warning_rank0("CoordEmbeddingGradMaskCallback found no trainable embedding param to mask.")
++
++    @override
++    def on_train_end(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
++        for h in self._handles:
++            h.remove()
++        self._handles.clear()
++
++
+ class LogCallback(TrainerCallback):
+     r"""A callback for logging training and evaluation status."""
+ 
+@@ -394,3 +448,93 @@
+                     "generating_args": self.generating_args.to_dict(),
+                 }
+             )
++
++
++class CoordRowSmoothCallback(TrainerCallback):
++    r"""Kernel-tied coordinate rows (2026-12-03, "rough ruler").
++
++    Each of the 1,001 coordinate rows is its own class and sees only ~28 box targets; the updates learned by
++    neighbouring rows correlate weakly (cosine 0.42). This hook replaces the gradient G [n_rows, dim] of the PEFT
++    trainable-token rows by K G, with K a row-normalised Gaussian over the bin axis (sigma in bins), i.e. the rows are
++    trained under the smoothing preconditioner K: a target at bin y also teaches y +- few. One atomic token per value and
++    the ordinary softmax are kept. The rows must be exactly the ordered coordinate block (COORD_TRAINABLE_TOKENS=lo,hi).
++    """
++
++    def __init__(self, sigma: float) -> None:
++        self.sigma = float(sigma)
++        self._handles: list[Any] = []
++
++    @override
++    def on_train_begin(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
++        model = kwargs.get("model")
++        hooked = 0
++        for name, param in (model.named_parameters() if model is not None else []):
++            if "trainable_tokens_delta" not in name or not param.requires_grad or param.dim() != 2:
++                continue
++            n = param.shape[0]
++            idx = torch.arange(n, dtype=torch.float32)
++            kern = torch.exp(-0.5 * ((idx[:, None] - idx[None, :]) / self.sigma) ** 2)
++            kern = kern / kern.sum(-1, keepdim=True)
++            cache: dict[Any, "torch.Tensor"] = {}
++
++            def hook(grad: "torch.Tensor", kern=kern, cache=cache) -> "torch.Tensor":
++                k = cache.get(grad.device)
++                if k is None:
++                    k = cache[grad.device] = kern.to(grad.device)
++                return (k @ grad.float()).to(grad.dtype)
++
++            self._handles.append(param.register_hook(hook))
++            hooked += 1
++            logger.info_rank0(f"Row-smooth (sigma={self.sigma} bins) on '{name}' (shape {tuple(param.shape)}).")
++        if hooked == 0:
++            raise ValueError("coord_row_smooth_sigma > 0 but no trainable_tokens_delta parameter was found.")
++
++    @override
++    def on_train_end(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
++        for h in self._handles:
++            h.remove()
++        self._handles.clear()
++
++
++class LoraWarmupFreezeCallback(TrainerCallback):
++    r"""Linear-probe-then-fine-tune for the coordinate ruler (2026-12-03, "lost pretrained readout").
++
++    The 1,001 coordinate rows start from a bag-of-digits init that reads nothing; while they are meaningless, their
++    gradients push LoRA to reshape features that already localise well with digit strings. For the first ``steps``
++    optimizer steps this callback multiplies every LoRA gradient by zero (AdamW without weight decay then leaves the
++    parameters untouched), so the rows first learn to read the pretrained features; afterwards LoRA trains normally.
++    """
++
++    def __init__(self, steps: int) -> None:
++        self.steps = int(steps)
++        self._state = {"frozen": True}
++        self._handles: list[Any] = []
++
++    @override
++    def on_train_begin(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
++        model = kwargs.get("model")
++        st = self._state
++        st["frozen"] = state.global_step < self.steps
++        n = 0
++        for name, param in (model.named_parameters() if model is not None else []):
++            if param.requires_grad and "lora_" in name:
++                self._handles.append(param.register_hook(lambda g, st=st: g * 0 if st["frozen"] else g))
++                n += 1
++        if n == 0:
++            raise ValueError("lora_freeze_steps > 0 but no trainable LoRA parameter was found.")
++        if getattr(args, "weight_decay", 0.0):
++            logger.warning_rank0("lora_freeze_steps with weight_decay > 0: frozen LoRA weights still decay.")
++        logger.info_rank0(f"LP-FT: gradients of {n} LoRA tensors are zeroed for the first {self.steps} steps.")
++
++    @override
++    def on_step_begin(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
++        frozen = state.global_step < self.steps
++        if self._state["frozen"] and not frozen:
++            logger.info_rank0(f"LP-FT: LoRA released at step {state.global_step}.")
++        self._state["frozen"] = frozen
++
++    @override
++    def on_train_end(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
++        for h in self._handles:
++            h.remove()
++        self._handles.clear()
+diff -ruN a/src/llamafactory/train/coord_reader.py b/src/llamafactory/train/coord_reader.py
+--- a/src/llamafactory/train/coord_reader.py
++++ b/src/llamafactory/train/coord_reader.py
+@@ -0,0 +1,236 @@
++# Copyright 2026 the LlamaFactory team.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++r"""Value reader for atomic coordinate tokens (coordinate-token study).
++
++Measured link: a model that writes <coord_k> reads its own written value back much less precisely than a
++model that writes digits (ridge probe at layer 6: ~59 vs ~24 ticks), because the input row of <coord_k> carries the
++value only coarsely (desc_init makes digit-permutation twins one vector; training moves rows by ~1/3 only).
++
++The reader adds, on the INPUT side only, Fourier features of the value (FoNE-style, Zhou et al. 2025):
++    embed(<coord_k>) = row_k + scale * W phi(k),   phi(k) = [k/1000, cos(2 pi k/T), sin(2 pi k/T) for T in PERIODS]
++W starts at zero, so the arm starts exactly at its parent; the output rows (logits) are untouched. The reader is a
++forward hook on the input embedding module, used in training (attached to the PEFT model) and at inference (attached to
++the merged model by ruler_grounding/infer.py --coord-reader <file>).
++"""
++
++import math
++import os
++
++import torch
++from torch import nn
++
++
++PERIODS = (2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000)
++FILE_NAME = "coord_reader.pt"
++
++
++class CoordFourierReader(nn.Module):
++    def __init__(self, hidden: int, lo: int, hi: int, scale: float = 0.01, periods=PERIODS) -> None:
++        super().__init__()
++        self.lo, self.hi, self.scale, self.periods = int(lo), int(hi), float(scale), tuple(int(t) for t in periods)
++        k = torch.arange(self.hi - self.lo + 1, dtype=torch.float32)
++        feats = [k / 1000.0]
++        for t in self.periods:
++            feats += [torch.cos(2 * math.pi * k / t), torch.sin(2 * math.pi * k / t)]
++        self.register_buffer("phi", torch.stack(feats, 1), persistent=False)  # [1001, 1 + 2 * len(periods)]
++        self.proj = nn.Linear(self.phi.size(1), hidden, bias=False)
++        nn.init.zeros_(self.proj.weight)
++        self._handle = None
++
++    def table(self) -> "torch.Tensor":
++        r"""The added input vector of every coordinate token, [1001, hidden]."""
++        return self.scale * self.proj(self.phi.to(self.proj.weight.device))
++
++    def _hook(self, module, args, output):
++        ids = args[0] if args else None
++        if not torch.is_tensor(ids) or not torch.is_tensor(output) or output.dim() != ids.dim() + 1:
++            return output
++        mask = (ids >= self.lo) & (ids <= self.hi)
++        if not bool(mask.any()):
++            return output
++        add = self.table().to(output.dtype)[(ids - self.lo).clamp(0, self.hi - self.lo)]
++        return output + add * mask.unsqueeze(-1).to(output.dtype)
++
++    def attach(self, model: "nn.Module") -> "CoordFourierReader":
++        r"""Hook the input embedding module of `model` (PEFT or plain HF model)."""
++        if self._handle is not None:
++            self._handle.remove()
++        self._handle = model.get_input_embeddings().register_forward_hook(self._hook)
++        return self
++
++    file_name = FILE_NAME
++
++    def save(self, output_dir: str) -> None:
++        os.makedirs(output_dir, exist_ok=True)
++        torch.save(
++            {
++                "proj_weight": self.proj.weight.detach().float().cpu(),
++                "lo": self.lo,
++                "hi": self.hi,
++                "scale": self.scale,
++                "periods": list(self.periods),
++            },
++            os.path.join(output_dir, self.file_name),
++        )
++
++    def load_weights(self, path: str) -> None:
++        sd = torch.load(path, map_location="cpu", weights_only=True)
++        if (sd["lo"], sd["hi"], list(sd["periods"])) != (self.lo, self.hi, list(self.periods)):
++            raise ValueError(f"coord reader {path} does not match: {sd['lo']}..{sd['hi']} {sd['periods']}")
++        self.scale = float(sd["scale"])
++        with torch.no_grad():
++            self.proj.weight.copy_(sd["proj_weight"].to(self.proj.weight))
++
++
++OUT_FILE_NAME = "coord_out_head.pt"
++
++
++class CoordFourierOutHead(CoordFourierReader):
++    r"""Value-structured term on the OUTPUT side of the coordinate tokens (coordinate-token study).
++
++    Measured link: the one-step 1,001-way ruler decision is less precise than a digit-by-digit decision at
++    every coordinate, the first one included, and reading the written value as digits (sRD2) does not close the gap.
++    Each of the 1,001 output rows is its own class trained from few examples. This head adds a term shared by all
++    values:
++        logit(<coord_k>) += h . (scale * W phi(k)),   phi as in CoordFourierReader,
++    i.e. a Fourier series in k whose coefficients h^T W are predicted from the last hidden state h, trained by every
++    coordinate target. W starts at zero (the arm starts exactly at its parent); the input rows are untouched. It is a
++    forward hook on the output embedding module (lm_head), so the loss (outputs.logits) and decoding both see it.
++    """
++
++    file_name = OUT_FILE_NAME
++
++    def _hook(self, module, args, output):
++        h = args[0] if args else None
++        if not torch.is_tensor(h) or not torch.is_tensor(output) or output.size(-1) <= self.hi:
++            return output
++        if h.size(-1) != self.proj.out_features or h.shape[:-1] != output.shape[:-1]:
++            return output
++        add = h.to(output.dtype) @ self.table().to(output.dtype).t()  # [..., 1001]
++        output[..., self.lo : self.hi + 1] += add  # in place on the logits: lm_head's backward does not need them
++        return output
++
++    def attach(self, model: "nn.Module") -> "CoordFourierOutHead":
++        r"""Hook the output embedding module (lm_head) of `model` (PEFT or plain HF model)."""
++        if self._handle is not None:
++            self._handle.remove()
++        self._handle = model.get_output_embeddings().register_forward_hook(self._hook)
++        return self
++
++
++NESTED_FILE_NAME = "coord_nested_head.pt"
++
++
++class CoordNestedOutHead(nn.Module):
++    r"""Coarse-conditioned residual on the coordinate logits (coordinate-token study).
++
++    The digit chain decides the fine part of a value AFTER the coarse part is fixed; a ruler row decides all 1,001
++    values in one linear read of h. This head adds, inside the one step, a fine decision conditioned on the coarse bin:
++        k = 10 c + f,   logit(<coord_k>) += scale * w_f . tanh(U rms(h) + E_c)
++    (c = 0..100, f = 0..9; k = 1000 is c = 100, f = 0). w starts at zero, so the arm starts exactly at its parent; the
++    input rows are untouched. Forward hook on lm_head (loss and decoding both see it). Computed in chunks of positions
++    under activation checkpointing while training (lm_head runs over every position of a long multimodal sequence).
++    """
++
++    file_name = NESTED_FILE_NAME
++
++    def __init__(self, hidden: int, lo: int, hi: int, rank: int = 128, scale: float = 1.0, chunk: int = 512) -> None:
++        super().__init__()
++        self.lo, self.hi, self.rank, self.scale, self.chunk = int(lo), int(hi), int(rank), float(scale), int(chunk)
++        self.n = self.hi - self.lo + 1
++        self.n_coarse = (self.n + 9) // 10
++        self.hidden = int(hidden)
++        self.U = nn.Linear(hidden, rank, bias=False)
++        self.E = nn.Parameter(torch.randn(self.n_coarse, rank))
++        self.w = nn.Linear(rank, 10, bias=False)
++        nn.init.zeros_(self.w.weight)
++        self._handle = None
++
++    def _added(self, h: "torch.Tensor") -> "torch.Tensor":
++        hf = h.to(self.U.weight.dtype)
++        hn = hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + 1e-6)
++        a = torch.tanh(self.U(hn).unsqueeze(-2) + self.E)  # [..., n_coarse, rank]
++        return self.scale * self.w(a).flatten(-2)[..., : self.n]  # [..., 1001]
++
++    def added(self, h: "torch.Tensor") -> "torch.Tensor":
++        r"""The term added to the coordinate logits for hidden states h [..., hidden] -> [..., 1001] (float32)."""
++        flat = h.reshape(-1, h.size(-1))
++        outs = []
++        for s in range(0, flat.size(0), self.chunk):
++            part = flat[s : s + self.chunk]
++            if torch.is_grad_enabled() and self.training:
++                outs.append(torch.utils.checkpoint.checkpoint(self._added, part, use_reentrant=False))
++            else:
++                outs.append(self._added(part))
++        return torch.cat(outs, 0).reshape(*h.shape[:-1], self.n)
++
++    def _hook(self, module, args, output):
++        h = args[0] if args else None
++        if not torch.is_tensor(h) or not torch.is_tensor(output) or output.size(-1) <= self.hi:
++            return output
++        if h.size(-1) != self.hidden or h.shape[:-1] != output.shape[:-1]:
++            return output
++        output[..., self.lo : self.hi + 1] += self.added(h).to(output.dtype)
++        return output
++
++    def attach(self, model: "nn.Module") -> "CoordNestedOutHead":
++        r"""Hook the output embedding module (lm_head) of `model` (PEFT or plain HF model)."""
++        if self._handle is not None:
++            self._handle.remove()
++        self._handle = model.get_output_embeddings().register_forward_hook(self._hook)
++        return self
++
++    def save(self, output_dir: str) -> None:
++        os.makedirs(output_dir, exist_ok=True)
++        sd = {k: v.detach().float().cpu() for k, v in self.state_dict().items()}
++        sd.update({"lo": self.lo, "hi": self.hi, "rank": self.rank, "scale": self.scale, "hidden": self.hidden})
++        torch.save(sd, os.path.join(output_dir, self.file_name))
++
++    def load_weights(self, path: str) -> None:
++        sd = torch.load(path, map_location="cpu", weights_only=True)
++        if (sd["lo"], sd["hi"], sd["rank"], sd["hidden"]) != (self.lo, self.hi, self.rank, self.hidden):
++            raise ValueError(f"coord nested head {path} does not match: {sd['lo']}..{sd['hi']} rank {sd['rank']}")
++        self.scale = float(sd["scale"])
++        with torch.no_grad():
++            for k, v in self.state_dict().items():
++                v.copy_(sd[k].to(v))
++
++
++def load_nested_head(model: "nn.Module", path: str) -> "CoordNestedOutHead":
++    r"""Inference: build the nested head saved at `path`, attach it to `model` (eval mode, no grad)."""
++    sd = torch.load(path, map_location="cpu", weights_only=True)
++    _, device = embed_dim_device(model.get_input_embeddings())
++    head = CoordNestedOutHead(sd["hidden"], sd["lo"], sd["hi"], sd["rank"], sd["scale"])
++    head.load_weights(path)
++    head.to(device).eval().requires_grad_(False)
++    return head.attach(model)
++
++
++def embed_dim_device(emb: "nn.Module"):
++    r"""Hidden size and device of an input embedding module (plain nn.Embedding or a PEFT wrapper around it)."""
++    w = getattr(emb, "weight", None)
++    p = w if torch.is_tensor(w) else next(emb.parameters())
++    return p.size(-1), p.device
++
++
++def load_reader(model: "nn.Module", path: str, cls=CoordFourierReader) -> "CoordFourierReader":
++    r"""Inference: build the reader (or, with cls=CoordFourierOutHead, the output head) saved at `path`, attach it to
++    `model` (eval mode, no grad)."""
++    sd = torch.load(path, map_location="cpu", weights_only=True)
++    hidden, device = embed_dim_device(model.get_input_embeddings())
++    reader = cls(hidden, sd["lo"], sd["hi"], sd["scale"], sd["periods"])
++    reader.load_weights(path)
++    reader.to(device).eval().requires_grad_(False)
++    return reader.attach(model)
+diff -ruN a/src/llamafactory/train/round12_views.py b/src/llamafactory/train/round12_views.py
+--- a/src/llamafactory/train/round12_views.py
++++ b/src/llamafactory/train/round12_views.py
+@@ -0,0 +1,322 @@
++"""Optional single-image SFT losses for the paired decimal/ruler grounding screen."""
++
++import copy
++from contextlib import ExitStack, contextmanager
++from pathlib import Path
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from ..extras import logging
++
++
++logger = logging.get_logger(__name__)
++DIGIT_CUE = "\n- Write every coordinate as a plain integer."
++BINS = 1001
++
++
++class BoxGrammar:
++    """Match the supervised bbox field. Clicks, prompt examples and digits in the answer do not enter either loss."""
++
++    def __init__(self, tokenizer, lo):
++        self.tok = tokenizer
++        self.lo = lo
++        self.key = tokenizer.encode('bbox_1000": [', add_special_tokens=False)
++        self.sep = tokenizer.encode(", ", add_special_tokens=False)
++        comma = tokenizer.encode(",", add_special_tokens=False)
++        digits = [tokenizer.encode(str(d), add_special_tokens=False) for d in range(10)]
++        if len(comma) != 1 or self.sep[:1] != comma or any(len(ids) != 1 for ids in digits):
++            raise ValueError("Round 12 needs single-token native decimal digits and a single comma terminator.")
++        self.digits = [ids[0] for ids in digits]
++        self.comma = comma[0]
++
++    def box(self, labels, ruler):
++        """Absolute unshifted x1 target index and four values, or None for another format or a partial box."""
++        digit = {v: i for i, v in enumerate(self.digits)}
++        for i, symbol in enumerate(labels):
++            if symbol != self.key[0] or labels[i : i + len(self.key)] != self.key:
++                continue
++            start = pos = i + len(self.key)
++            values = []
++            for edge in range(4):
++                if edge:
++                    if labels[pos : pos + len(self.sep)] != self.sep:
++                        break
++                    pos += len(self.sep)
++                if ruler:
++                    if pos >= len(labels) or not self.lo <= labels[pos] < self.lo + BINS:
++                        break
++                    values.append(labels[pos] - self.lo)
++                    pos += 1
++                else:
++                    end = pos
++                    while end < len(labels) and labels[end] in digit:
++                        end += 1
++                    if not 1 <= end - pos <= 4:
++                        break
++                    spelling = "".join(str(digit[t]) for t in labels[pos:end])
++                    value = int(spelling)
++                    if value >= BINS or str(value) != spelling:
++                        break
++                    values.append(value)
++                    pos = end
++            if len(values) == 4 and pos < len(labels) and labels[pos] >= 0:
++                if self.tok.decode([labels[pos]]).startswith("]"):
++                    return start, values
++        return None
++
++
++class ViewCollator:
++    def __init__(self, collator, grammar, paired_dataset=None):
++        self.inner = collator
++        self.grammar = grammar
++        self.dataset = paired_dataset
++
++    def __call__(self, features):
++        if len(features) != 1:
++            raise ValueError("Round 12's single-image screen uses per_device_train_batch_size=1.")
++        row = dict(features[0])
++        index = row.pop("round12_row", None)
++        # The multimodal collator pops image metadata. Give it a separate dictionary.
++        batch = self.inner([dict(row)])
++        box = self.grammar.box(batch["labels"][0].tolist(), ruler=True)
++        if box is None:
++            if self.dataset is not None and index is not None and index < len(self.dataset) // 2:
++                if self.grammar.box(row["labels"], ruler=False) is not None:
++                    raise ValueError("The paired training data must place ruler records before their digit siblings.")
++            return batch
++        batch["round12_box"] = box
++        if self.dataset is None or index is None:
++            return batch
++        half = len(self.dataset) // 2
++        if index >= half:
++            raise ValueError("A ruler row was found in the decimal half of the paired training data.")
++        peer = self.dataset[index + half]
++        digit_box = self.grammar.box(peer["labels"], ruler=False)
++        if digit_box is None or box[1] != digit_box[1] or row["images"] != peer["images"]:
++            raise ValueError(f"Different image or box in Round 12 training pair {index}.")
++        prefix = peer["input_ids"][: digit_box[0]]
++        raw_position = self.grammar.box(row["labels"], ruler=True)[0]
++        tok = self.grammar.tok
++
++        def decode(ids):
++            return tok.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
++
++        digit_text = decode(prefix)
++        if digit_text.count(DIGIT_CUE) != 1 or digit_text.replace(DIGIT_CUE, "", 1) != decode(
++            row["input_ids"][:raw_position]
++        ):
++            raise ValueError(f"Different answer, question or prompt in Round 12 training pair {index}.")
++        # Exact sibling tokens through the opening bracket. Both views use these same collated pixels.
++        batch["round12_digit_prefix"] = torch.tensor([prefix], dtype=torch.long)
++        return batch
++
++
++class FutureEdges(nn.Module):
++    """Three train-only ruler classifiers on the same pre-x1 state."""
++
++    file_name = "round12_future_edges.pt"
++
++    def __init__(self, hidden):
++        super().__init__()
++        self.proj = nn.Linear(hidden, 3 * BINS, bias=False, device="cpu", dtype=torch.float32)
++
++    def loss(self, state, targets, sigma):
++        logits = self.proj(state.to(self.proj.weight.dtype)).reshape(3, BINS).float()
++        ticks = torch.arange(BINS, dtype=logits.dtype, device=logits.device)
++        centers = torch.as_tensor(targets, dtype=logits.dtype, device=logits.device)
++        target = (-0.5 * ((ticks[None] - centers[:, None]) / sigma).square()).softmax(-1)
++        return -(target * logits.log_softmax(-1)).sum()
++
++    def save(self, output_dir):
++        torch.save(self.state_dict(), Path(output_dir) / self.file_name)
++
++    def load_weights(self, path):
++        self.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
++
++
++def hundred_kl(ruler_logits, digit_mass):
++    """KL(stopgrad native decimal bucket distribution || ruler bucket distribution)."""
++    z = ruler_logits.float()
++    # Ten equal blocks and the singleton endpoint. logsumexp preserves tiny student masses.
++    log_mass = torch.cat((z[:1000].reshape(10, 100).logsumexp(-1), z[1000:1001]))
++    return F.kl_div(log_mass.log_softmax(-1), digit_mass.detach().to(z), reduction="sum")
++
++
++def native_hundreds(root, first, second, after_100):
++    """Exact bucket masses under native unpadded 0..1000 grammar with locally normalized transitions.
++
++    root[d]; first[d-1,e or comma]; second[d-1,e,f or comma]; after_100[comma or 0].
++    Decimal prefixes that already fix a bucket need no further LM evaluations.
++    """
++    p1 = root.float().softmax(-1)
++    p2 = first.float().softmax(-1)
++    p3 = second.float().softmax(-1)
++    p4 = after_100.float().softmax(-1)
++    pairs = p1[1:, None] * p2[:, :10]
++    small = p1[0] + (p1[1:] * p2[:, 10]).sum() + (pairs * p3[:, :, 10]).sum()
++    triples = pairs[:, :, None] * p3[:, :, :10]
++    mass100 = triples[0, 0, 0]
++    # Split prefix 100 into "100," and "1000," without subtracting two nearly equal masses.
++    one_hundred = torch.cat((mass100[None] * p4[:1], triples[0].flatten()[1:])).sum()
++    return torch.cat((small[None], one_hundred[None], triples[1:].sum((1, 2)), (mass100 * p4[1])[None]))
++
++
++@contextmanager
++def teacher_mode(model):
++    modes = [(m, m.training) for m in model.modules()]
++    try:
++        model.eval()
++        with torch.no_grad():
++            yield
++    finally:
++        for module, mode in modes:
++            module.training = mode
++
++
++def native_teacher(model, inputs, prefix, grammar, check_cache):
++    """Qwen3.5, one image prefill plus at most ten incremental paths resident at once."""
++    core = model.get_base_model() if hasattr(model, "get_base_model") else model
++    config = core.config
++    if config.model_type != "qwen3_5" or inputs["image_grid_thw"].shape[0] != 1:
++        raise ValueError("The Round 12 native decimal teacher expects one Qwen3.5 image.")
++    digits = torch.tensor(grammar.digits, device=prefix.device)
++    symbols = torch.cat((digits, digits.new_tensor([grammar.comma])))
++    stop_zero = symbols[[10, 0]]
++    base_mm = {k: inputs[k] for k in ("pixel_values", "image_grid_thw")}
++
++    def prefill(ids, keep, cache):
++        return core(
++            input_ids=ids,
++            attention_mask=torch.ones_like(ids),
++            mm_token_type_ids=ids.eq(config.image_token_id).int(),
++            **base_mm,
++            logits_to_keep=keep,
++            use_cache=cache,
++            return_dict=True,
++        )
++
++    def step(cache, ids, pos):
++        batch = len(ids)
++        return core(
++            input_ids=ids.reshape(batch, 1),
++            position_ids=pos.reshape(1, 1, 1).expand(3, batch, 1),
++            past_key_values=cache,
++            logits_to_keep=1,
++            use_cache=True,
++            return_dict=True,
++        )
++
++    with teacher_mode(model):
++        out = prefill(prefix, 1, True)
++        cache0 = out.past_key_values
++        position = prefix.size(1) + core.model.rope_deltas.reshape(())
++        root = out.logits[0, -1, digits].float()
++        del out
++        firsts, seconds = [], []
++        # Each copy starts at the untouched image/text prefix. One-token steps handle recurrent and full attention.
++        for d in range(1, 10):
++            one = step(copy.deepcopy(cache0), digits[d : d + 1], position)
++            firsts.append(one.logits[0, -1, symbols].float())
++            cache = one.past_key_values
++            cache.reorder_cache(digits.new_zeros(10))
++            del one
++            two = step(cache, digits, position + 1)
++            seconds.append(two.logits[:, -1, :].index_select(-1, symbols).float())
++            if d == 1:
++                cache = two.past_key_values
++                cache.reorder_cache(digits.new_zeros(1))
++                three = step(cache, digits[:1], position + 2)
++                hundred = three.logits[0, -1, stop_zero].float()
++                del three
++            del two, cache
++        del cache0
++        if check_cache:
++            # The native branch uses a hybrid recurrent/KV cache. Replay three prefixes once on the actual device.
++            ids = torch.cat((prefix, digits[[1, 0, 0]][None]), 1)
++            check = prefill(ids, 3, False).logits[0]
++            cached = (firsts[0], seconds[0][0], hundred)
++            direct = (check[0, symbols], check[1, symbols], check[2, stop_zero])
++            tv = max(float((a.softmax(-1) - b.float().softmax(-1)).abs().sum()) / 2 for a, b in zip(cached, direct))
++            if not tv <= 0.03:
++                raise ValueError(f"Round 12 decimal cache/full replay total variation {tv:.4f} exceeds 0.03.")
++            logger.info_rank0(f"Round 12 decimal cache/full replay TV {tv:.5f}.")
++        return native_hundreds(root, torch.stack(firsts), torch.stack(seconds), hundred)
++
++
++class Round12Training:
++    def __init__(self, trainer, tok, lo):
++        ft = trainer.finetuning_args
++        self.mtp = ft.coord_box_mtp_weight
++        self.kl = ft.coord_view_kl_weight
++        self.sigma = ft.coord_soft_sigma
++        if min(self.mtp, self.kl) < 0 or (self.mtp and self.kl) or self.sigma <= 0:
++            raise ValueError("Use one positive Round 12 weight with the dual soft-coordinate recipe.")
++        if trainer.args.per_device_train_batch_size != 1:
++            raise ValueError("The Round 12 training screen needs one image per microbatch.")
++        self.lo = lo
++        self.grammar = BoxGrammar(tok, lo)
++        self.lm_head = trainer.model.get_output_embeddings()
++        self.future = None
++        self.peer_checked = False
++        if self.mtp:
++            # Creating a train-only head must leave the base sampler/dropout random streams intact.
++            with torch.random.fork_rng(devices=[]):
++                self.future = FutureEdges(trainer.model.config.text_config.hidden_size)
++            self.future.to(next(trainer.model.parameters()).device)
++            trainer.model.add_module("round12_future_edges", self.future)
++        dataset = None
++        if self.kl:
++            dataset = trainer.train_dataset
++            if not len(dataset) or len(dataset) % 2:
++                raise ValueError("Round 12 KL requires equally many paired ruler and decimal records.")
++            trainer.train_dataset = dataset.add_column("round12_row", list(range(len(dataset))))
++        trainer.data_collator = ViewCollator(trainer.data_collator, self.grammar, dataset)
++
++    def compute(self, parent_loss, model, inputs, *args, **kwargs):
++        inputs = dict(inputs)
++        box = inputs.pop("round12_box", None)
++        prefix = inputs.pop("round12_digit_prefix", None)
++        if not model.training or box is None:
++            return parent_loss(model, inputs, *args, **kwargs)
++        if self.kl and prefix is None:
++            raise ValueError("A training ruler box is missing its validated decimal sibling prefix.")
++        start, values = box
++        full_length = inputs["labels"].size(1)
++        teacher = None
++        if self.kl:
++            teacher = native_teacher(model, inputs, prefix, self.grammar, not self.peer_checked)
++            self.peer_checked = True
++
++        def x1_position(kept):
++            # The LM at absolute target index start-1 predicts x1. Kept tails end at the full sequence end.
++            pos = start - 1 - (full_length - kept)
++            if not 0 <= pos < kept:
++                raise ValueError("The kept logits omit the context immediately before x1.")
++            return pos
++
++        future_loss = []
++
++        def capture_state(module, args):
++            hidden = args[0]
++            h = hidden[0, x1_position(hidden.size(1))]
++            future_loss.append(self.future.loss(h, values[1:], self.sigma))
++
++        def attach_sum(module, args, outputs):
++            if self.mtp:
++                if len(future_loss) != 1:
++                    raise RuntimeError("Expected one LM-head pre-x1 state.")
++                aux = self.mtp * future_loss[0]
++            else:
++                logits = outputs["logits"]
++                z = logits[0, x1_position(logits.size(1)), self.lo : self.lo + BINS]
++                aux = self.kl * hundred_kl(z, teacher)
++            outputs["round12_aux_sum"] = aux
++
++        # Hooks last one student forward. The existing CE/NTL function supplies the accumulation denominator.
++        with ExitStack() as hooks:
++            if self.mtp:
++                hooks.enter_context(self.lm_head.register_forward_pre_hook(capture_state))
++            hooks.enter_context(model.register_forward_hook(attach_sum))
++            return parent_loss(model, inputs, *args, **kwargs)
+diff -ruN a/src/llamafactory/train/sft/trainer.py b/src/llamafactory/train/sft/trainer.py
+--- a/src/llamafactory/train/sft/trainer.py
++++ b/src/llamafactory/train/sft/trainer.py
+@@ -28,7 +28,12 @@
+ 
+ from ...extras import logging
+ from ...extras.constants import IGNORE_INDEX
+-from ..callbacks import SaveProcessorCallback
++from ..callbacks import (
++    CoordEmbeddingGradMaskCallback,
++    CoordRowSmoothCallback,
++    LoraWarmupFreezeCallback,
++    SaveProcessorCallback,
++)
+ from ..fp8_utils import configure_fp8_environment, patch_accelerator_for_fp8, verify_fp8_status
+ from ..trainer_utils import create_custom_optimizer, create_custom_scheduler
+ 
+@@ -123,11 +128,219 @@
+                 asft_loss_func,
+                 asft_alpha=finetuning_args.asft_alpha,
+             )
++        elif finetuning_args.use_ntl_loss:
++            from ..trainer_utils import ntl_loss_func
++
++            tok = getattr(self.processing_class, "tokenizer", self.processing_class)
++            prefix = finetuning_args.ntl_coord_token_prefix
++            coord_lo = tok.convert_tokens_to_ids(f"{prefix}0>")
++            coord_hi = tok.convert_tokens_to_ids(f"{prefix}1000>")
++            unk = tok.unk_token_id
++            no_block = coord_lo in (None, unk) or coord_hi in (None, unk) or (coord_hi - coord_lo) != 1000
++            if no_block and os.environ.get("CE_ONLY_NO_COORD_BLOCK") == "1":
++                # Digit-string configurations (2026-12-01): run plain CE through the SAME loss function
++                # (same normalisation, same supervised-tail / fp32-only-where-supervised memory path) as the
++                # token arms, so arms A and B differ only in the targets. No coord block -> NTL term is identically 0.
++                if finetuning_args.ntl_loss_weight != 0.0:
++                    raise ValueError("CE_ONLY_NO_COORD_BLOCK requires ntl_loss_weight: 0.")
++                coord_lo = coord_hi = -1
++                logger.warning_rank0("CE_ONLY_NO_COORD_BLOCK=1: no coord block; ntl_loss_func runs as plain CE.")
++            elif no_block:
++                raise ValueError(
++                    f"use_ntl_loss requires a contiguous coordinate token block {prefix}0>..{prefix}1000>; "
++                    f"resolved lo={coord_lo}, hi={coord_hi}. Add them via new_special_tokens_config first."
++                )
++            if coord_lo >= 0 and tok.convert_tokens_to_ids(f"{prefix}500>") != coord_lo + 500:
++                raise ValueError("Coordinate tokens are not contiguous/ordered; NTL value mapping would be wrong.")
++
++            coord_annot = None
++            if finetuning_args.coord_annot_file:
++                import json as _json
++
++                with open(finetuning_args.coord_annot_file) as _f:
++                    coord_annot = _json.load(_f)
++                if coord_lo < 0:
++                    raise ValueError("coord_annot_file needs the coordinate token block.")
++                logger.info_rank0(
++                    f"Annotator-aware targets: {len(coord_annot)} records from {finetuning_args.coord_annot_file}; "
++                    f"sigma0={finetuning_args.coord_annot_sigma0} kappa={finetuning_args.coord_annot_kappa} "
++                    f"max={finetuning_args.coord_annot_sigma_max} beta={finetuning_args.coord_annot_beta} "
++                    f"points={finetuning_args.coord_annot_point_sigma}"
++                )
++            digit_kw = {}
++            if finetuning_args.digit_soft_sigma > 0:
++                if coord_lo >= 0 and not finetuning_args.digit_soft_with_coord:
++                    raise ValueError("digit_soft_sigma is the digit-arm control: it needs CE_ONLY_NO_COORD_BLOCK=1 "
++                                     "(or digit_soft_with_coord: true for a Dual run).")
++                digit_ids = [tok.convert_tokens_to_ids(str(k)) for k in range(10)]
++                if any(tok.decode([t]) != str(k) for k, t in enumerate(digit_ids)):
++                    raise ValueError("digit_soft_sigma needs one token per digit.")
++                digit_kw = dict(
++                    digit_soft_sigma=finetuning_args.digit_soft_sigma,
++                    digit_ids=digit_ids,
++                    digit_key_ids=tok('bbox_1000": [', add_special_tokens=False)["input_ids"],
++                    digit_skip_prev_id=tok.convert_tokens_to_ids("_"),
++                )
++                logger.info_rank0(f"Digit soft targets: sigma={finetuning_args.digit_soft_sigma} {digit_kw}")
++            if finetuning_args.coord_read_digits:
++                if coord_lo < 0 or finetuning_args.digit_soft_sigma > 0:
++                    raise ValueError("coord_read_digits needs the coordinate block and excludes digit_soft_sigma.")
++                digit_ids = [tok.convert_tokens_to_ids(str(k)) for k in range(10)]
++                if any(tok.decode([t]) != str(k) for k, t in enumerate(digit_ids)):
++                    raise ValueError("coord_read_digits needs one token per digit.")
++                digit_kw = dict(
++                    coord_read_digits=True,
++                    digit_ids=digit_ids,
++                    digit_key_ids=tok('bbox_1000": [', add_special_tokens=False)["input_ids"],
++                    digit_skip_prev_id=tok.convert_tokens_to_ids("_"),
++                )
++                logger.info_rank0(f"Ruler head on a digit reader: {digit_kw}")
++            self.compute_loss_func = partial(
++                ntl_loss_func,
++                ntl_weight=finetuning_args.ntl_loss_weight,
++                coord_lo=coord_lo,
++                coord_hi=coord_hi,
++                coord_soft_sigma=finetuning_args.coord_soft_sigma,
++                coord_soft_frame=finetuning_args.coord_soft_frame,
++                coord_soft_shape=finetuning_args.coord_soft_shape,
++                coord_ce_block_only=finetuning_args.coord_ce_block_only,
++                coord_text_mask=finetuning_args.coord_text_mask,
++                ntl_target_sigma=finetuning_args.ntl_target_sigma,
++                ntl_rps=finetuning_args.ntl_rps,
++                ntl_rps_box_only=finetuning_args.ntl_rps_box_only,
++                ntl_box_rign_weight=finetuning_args.ntl_box_rign_weight,
++                ntl_x1_window_weight=finetuning_args.ntl_x1_window_weight,
++                ntl_scale_ref=finetuning_args.ntl_scale_ref,
++                ntl_eiou_weight=finetuning_args.ntl_eiou_weight,
++                coord_noise_sigma=finetuning_args.coord_noise_sigma,
++                ntl_pyramid=finetuning_args.ntl_pyramid,
++                coord_grid_weight=finetuning_args.coord_grid_weight,
++                coord_grid_step=finetuning_args.coord_grid_step,
++                coord_grid_box_only=finetuning_args.coord_grid_box_only,
++                coord_annot=coord_annot,
++                coord_annot_sigma0=finetuning_args.coord_annot_sigma0,
++                coord_annot_kappa=finetuning_args.coord_annot_kappa,
++                coord_annot_sigma_max=finetuning_args.coord_annot_sigma_max,
++                coord_annot_beta=finetuning_args.coord_annot_beta,
++                coord_annot_point_sigma=finetuning_args.coord_annot_point_sigma,
++                **digit_kw,
++            )
++            logger.info_rank0(
++                f"NTL loss enabled: coord token ids [{coord_lo}, {coord_hi}], weight {finetuning_args.ntl_loss_weight}."
++                " Watch box_IoU in the [IoU] log line."
++            )
++
++        self.round12_views = None
++        self.round12_future_edges = None
++        if finetuning_args.coord_box_mtp_weight or finetuning_args.coord_view_kl_weight:
++            from ..round12_views import Round12Training
++
++            if not finetuning_args.use_ntl_loss or getattr(self.compute_loss_func, "keywords", {}).get("coord_lo", -1) < 0:
++                raise ValueError("Round 12 needs the ruler CE/NTL loss on 1001 coordinate tokens.")
++            self.round12_views = Round12Training(self, tok, coord_lo)
++            self.round12_future_edges = self.round12_views.future
++
++        if finetuning_args.lora_freeze_steps > 0:
++            self.add_callback(LoraWarmupFreezeCallback(finetuning_args.lora_freeze_steps))
++
++        if finetuning_args.coord_row_smooth_sigma > 0:
++            self.add_callback(CoordRowSmoothCallback(finetuning_args.coord_row_smooth_sigma))
++            logger.info_rank0(f"Kernel-tied coordinate rows: sigma {finetuning_args.coord_row_smooth_sigma} bins.")
++
++        if finetuning_args.train_only_new_token_embeddings:
++            tok = getattr(self.processing_class, "tokenizer", self.processing_class)
++            prefix = finetuning_args.ntl_coord_token_prefix
++            lo = tok.convert_tokens_to_ids(f"{prefix}0>")
++            hi = tok.convert_tokens_to_ids(f"{prefix}1000>")
++            unk = tok.unk_token_id
++            if lo in (None, unk) or hi in (None, unk) or (hi - lo) != 1000:
++                raise ValueError(
++                    f"train_only_new_token_embeddings requires the {prefix}0>..{prefix}1000> block; resolved lo={lo}, hi={hi}."
++                )
++            self.add_callback(CoordEmbeddingGradMaskCallback(lo, hi))
++            logger.info_rank0(f"Embedding grad-mask enabled: only rows [{lo}, {hi}] will train.")
++
++        self.coord_reader = None
++        if finetuning_args.coord_fourier_reader:
++            from ..coord_reader import CoordFourierReader, embed_dim_device
++
++            tok = getattr(self.processing_class, "tokenizer", self.processing_class)
++            prefix = finetuning_args.ntl_coord_token_prefix
++            lo, hi = tok.convert_tokens_to_ids(f"{prefix}0>"), tok.convert_tokens_to_ids(f"{prefix}1000>")
++            if lo in (None, tok.unk_token_id) or hi in (None, tok.unk_token_id) or (hi - lo) != 1000:
++                raise ValueError(f"coord_fourier_reader needs the {prefix}0>..{prefix}1000> block; got {lo}..{hi}.")
++            hidden, device = embed_dim_device(self.model.get_input_embeddings())
++            reader = CoordFourierReader(hidden, lo, hi, finetuning_args.coord_reader_scale)
++            reader.to(device)
++            self.model.add_module("coord_reader", reader)  # a submodule: its weight joins the optimizer
++            self.coord_reader = reader.attach(self.model)
++            logger.info_rank0(
++                f"Coordinate value reader: {reader.phi.size(1)} Fourier features -> {hidden}, "
++                f"scale {reader.scale}, zero-initialised; ids [{lo}, {hi}]."
++            )
++
++        self.coord_out_head = None
++        if finetuning_args.coord_fourier_out_head:
++            from ..coord_reader import CoordFourierOutHead, embed_dim_device
++
++            tok = getattr(self.processing_class, "tokenizer", self.processing_class)
++            prefix = finetuning_args.ntl_coord_token_prefix
++            lo, hi = tok.convert_tokens_to_ids(f"{prefix}0>"), tok.convert_tokens_to_ids(f"{prefix}1000>")
++            if lo in (None, tok.unk_token_id) or hi in (None, tok.unk_token_id) or (hi - lo) != 1000:
++                raise ValueError(f"coord_fourier_out_head needs the {prefix}0>..{prefix}1000> block; got {lo}..{hi}.")
++            hidden, device = embed_dim_device(self.model.get_input_embeddings())
++            head = CoordFourierOutHead(hidden, lo, hi, finetuning_args.coord_out_head_scale)
++            head.to(device)
++            self.model.add_module("coord_out_head", head)  # a submodule: its weight joins the optimizer
++            self.coord_out_head = head.attach(self.model)
++            logger.info_rank0(
++                f"Coordinate output head: {head.phi.size(1)} Fourier features from h ({hidden}), "
++                f"scale {head.scale}, zero-initialised; logits [{lo}, {hi}]."
++            )
++
++        self.coord_nested_head = None
++        if finetuning_args.coord_nested_head:
++            from ..coord_reader import CoordNestedOutHead, embed_dim_device
++
++            tok = getattr(self.processing_class, "tokenizer", self.processing_class)
++            prefix = finetuning_args.ntl_coord_token_prefix
++            lo, hi = tok.convert_tokens_to_ids(f"{prefix}0>"), tok.convert_tokens_to_ids(f"{prefix}1000>")
++            if lo in (None, tok.unk_token_id) or hi in (None, tok.unk_token_id) or (hi - lo) != 1000:
++                raise ValueError(f"coord_nested_head needs the {prefix}0>..{prefix}1000> block; got {lo}..{hi}.")
++            hidden, device = embed_dim_device(self.model.get_input_embeddings())
++            nh = CoordNestedOutHead(hidden, lo, hi, finetuning_args.coord_nested_rank, finetuning_args.coord_nested_scale)
++            nh.to(device)
++            self.model.add_module("coord_nested_head", nh)  # a submodule: its weights join the optimizer
++            self.coord_nested_head = nh.attach(self.model)
++            logger.info_rank0(
++                f"Coordinate nested head: {nh.n_coarse} coarse bins x 10, rank {nh.rank}, scale {nh.scale}, "
++                f"w zero-initialised; logits [{lo}, {hi}]."
++            )
+ 
+         if training_args.fp8 and hasattr(self, "accelerator"):  # verify FP8 status after trainer initialization
+             verify_fp8_status(self.accelerator, training_args)
+ 
+     @override
++    def _save(self, output_dir: Optional[str] = None, state_dict=None):
++        super()._save(output_dir, state_dict)
++        for name in ("coord_reader", "coord_out_head", "coord_nested_head", "round12_future_edges"):
++            if getattr(self, name, None) is not None:
++                getattr(self, name).save(output_dir if output_dir is not None else self.args.output_dir)
++
++    @override
++    def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
++        super()._load_from_checkpoint(resume_from_checkpoint, model)
++        for name in ("coord_reader", "coord_out_head", "coord_nested_head", "round12_future_edges"):
++            part = getattr(self, name, None)
++            if part is None:
++                continue
++            path = os.path.join(resume_from_checkpoint, part.file_name)
++            if not os.path.isfile(path):
++                raise FileNotFoundError(f"resuming a run with {name} needs {path}")
++            part.load_weights(path)
++            logger.info_rank0(f"{name} restored from {path}.")
++
++    @override
+     def create_optimizer(self) -> "torch.optim.Optimizer":
+         if self.optimizer is None:
+             self.optimizer = create_custom_optimizer(self.model, self.args, self.finetuning_args)
+@@ -159,6 +372,19 @@
+             outputs = model(**inputs)
+             return self.compute_loss_func(outputs, inputs["labels"], ref_logits)
+         else:
++            # Memory (2026-11-30): with NTL, only the supervised tail needs logits. Pass logits_to_keep = length of
++            # the tail that contains every supervised label, so the model does not materialise [T, V] logits for
++            # ~6k image tokens (OOM on 24 GB). ntl_loss_func aligns labels to the kept tail; loss value unchanged.
++            if self.finetuning_args.use_ntl_loss and "labels" in inputs and model.training:
++                lab = inputs["labels"]
++                sup = (lab != IGNORE_INDEX).any(0).nonzero()
++                if len(sup):
++                    first = int(sup[0])
++                    keep = lab.size(1) - first + 1
++                    if keep < lab.size(1):
++                        inputs = {**inputs, "logits_to_keep": keep}
++            if self.round12_views is not None:
++                return self.round12_views.compute(super().compute_loss, model, inputs, *args, **kwargs)
+             return super().compute_loss(model, inputs, *args, **kwargs)
+ 
+     @override
+diff -ruN a/src/llamafactory/train/trainer_utils.py b/src/llamafactory/train/trainer_utils.py
+--- a/src/llamafactory/train/trainer_utils.py
++++ b/src/llamafactory/train/trainer_utils.py
+@@ -409,6 +409,47 @@
+     return optimizer
+ 
+ 
++def _create_coord_row_optimizer(
++    model: "PreTrainedModel",
++    training_args: "TrainingArguments",
++    finetuning_args: "FinetuningArguments",
++) -> "torch.optim.Optimizer":
++    r"""Own learning rate for the trainable new-token rows (2026-12-04, new-token study).
++
++    The rows added to the vocabulary (PEFT trainable tokens, parameter ``trainable_tokens_delta``) start from an
++    initialisation, not from pretraining, and each row is a target only a few dozen times; the adapter starts from a
++    working model. ``coord_row_lr_scale`` multiplies the learning rate of those rows only; every other trainable
++    parameter keeps the Trainer's default grouping (weight decay on non-bias, non-norm weights). The scheduler scales
++    both groups alike.
++    """
++    decay = set(_get_decay_parameter_names(model))
++    rows, dec, nodec = [], [], []
++    for name, param in model.named_parameters():
++        if not param.requires_grad:
++            continue
++        if "trainable_tokens_delta" in name:
++            rows.append(param)
++        elif name in decay:
++            dec.append(param)
++        else:
++            nodec.append(param)
++    if not rows:
++        raise ValueError("coord_row_lr_scale != 1 but no trainable_tokens_delta parameter was found.")
++    lr = training_args.learning_rate
++    optim_class, optim_kwargs = Trainer.get_optimizer_cls_and_kwargs(training_args)
++    groups = [
++        dict(params=dec, lr=lr, weight_decay=training_args.weight_decay),
++        dict(params=nodec, lr=lr, weight_decay=0.0),
++        dict(params=rows, lr=lr * finetuning_args.coord_row_lr_scale, weight_decay=0.0),
++    ]
++    optimizer = optim_class([g for g in groups if g["params"]], **optim_kwargs)
++    logger.info_rank0(
++        f"New-token rows: {len(rows)} tensor(s) at learning rate {lr * finetuning_args.coord_row_lr_scale:.2e} "
++        f"({finetuning_args.coord_row_lr_scale:g} x the adapter's {lr:.2e})."
++    )
++    return optimizer
++
++
+ def _create_badam_optimizer(
+     model: "PreTrainedModel",
+     training_args: "TrainingArguments",
+@@ -538,6 +579,9 @@
+     if finetuning_args.loraplus_lr_ratio is not None:
+         return _create_loraplus_optimizer(model, training_args, finetuning_args)
+ 
++    if getattr(finetuning_args, "coord_row_lr_scale", 1.0) != 1.0:
++        return _create_coord_row_optimizer(model, training_args, finetuning_args)
++
+     if finetuning_args.use_badam:
+         return _create_badam_optimizer(model, training_args, finetuning_args)
+ 
+@@ -683,6 +727,617 @@
+     return loss
+ 
+ 
++
++def _iter_expected_boxes(
++    logits: "torch.Tensor",
++    shift_labels: "torch.Tensor",
++    coord_lo: int,
++    coord_hi: int,
++):
++    r"""Yield ``(pred_box, target_box)`` in [0, 1] for every sample carrying a full bbox.
++
++    The box is the FIRST four coordinate tokens of the sample, which is where ``bbox_1000``
++    sits in the emitted JSON; the point coordinates that follow are ignored. Each predicted
++    coordinate is decoded by EXPECTATION over the bins (the GFL/DFL integral).
++    """
++    n_bins = coord_hi - coord_lo + 1
++    bins = torch.arange(n_bins, device=logits.device, dtype=logits.dtype)
++    coord_mask = (shift_labels >= coord_lo) & (shift_labels <= coord_hi)
++
++    for b in range(logits.size(0)):
++        positions = coord_mask[b].nonzero(as_tuple=True)[0][:4]
++        if positions.numel() < 4:
++            continue
++
++        probs = torch.softmax(logits[b, positions, coord_lo : coord_hi + 1], dim=-1)
++        pred = (probs * bins).sum(dim=-1) / (n_bins - 1)
++        target = (shift_labels[b, positions] - coord_lo).to(logits.dtype) / (n_bins - 1)
++        yield pred, target
++
++
++def expected_box_iou(
++    logits: "torch.Tensor",
++    shift_labels: "torch.Tensor",
++    coord_lo: int,
++    coord_hi: int,
++) -> tuple[float, int]:
++    r"""Mean plain IoU between the expectation-decoded boxes and their targets.
++
++    Diagnostic only — computed under ``no_grad`` and never part of the loss. This is the
++    number to watch during training: it says whether the boxes are actually landing on
++    their targets, which a falling total loss does not.
++    """
++    ious = []
++    with torch.no_grad():
++        for pred, target in _iter_expected_boxes(logits, shift_labels, coord_lo, coord_hi):
++            px1, px2 = torch.minimum(pred[0], pred[2]), torch.maximum(pred[0], pred[2])
++            py1, py2 = torch.minimum(pred[1], pred[3]), torch.maximum(pred[1], pred[3])
++            tx1, ty1, tx2, ty2 = target
++            inter = (torch.clamp(torch.minimum(px2, tx2) - torch.maximum(px1, tx1), min=0)
++                     * torch.clamp(torch.minimum(py2, ty2) - torch.maximum(py1, ty1), min=0))
++            union = (px2 - px1) * (py2 - py1) + (tx2 - tx1) * (ty2 - ty1) - inter
++            ious.append((inter / (union + 1e-7)).item())
++
++    return (sum(ious) / len(ious), len(ious)) if ious else (0.0, 0)
++
++
++
++def _grid_kernel(n_bins: int, step: int, device, dtype) -> "torch.Tensor":
++    r"""[nodes, bins] triangular weights: bin k gives 1 - |k - node| / step to each node within one step (columns sum to 1)."""
++    nodes = torch.arange(0, n_bins + step - 1, step, device=device, dtype=dtype)
++    bins = torch.arange(n_bins, device=device, dtype=dtype)
++    return (1 - (bins[None, :] - nodes[:, None]).abs() / step).clamp_min(0)
++
++
++_ANNOT_STAT = {"hit": 0, "miss": 0}
++
++
++_DIGIT_TREE_CACHE: dict = {}
++_DIGIT_STAT = {"runs": 0, "nokey": 0}
++
++
++def _digit_tree_targets(sigma: float, n_max: int = 1000, frame: int = -1, shape: str = "gauss") -> list:
++    r"""Digit-tree factorisation of a Gaussian target over the integer values 0..n_max (2026-12-04).
++
++    The digit arm writes a coordinate as its decimal string. A soft target over VALUES, q(v') ~ N(v, sigma^2), is
++    expressed on that string by the chain rule: after the first t digits of the label, the next symbol is digit d with
++    probability q(values whose string starts with prefix + d) / q(values whose string starts with prefix), and the
++    number ends there with probability q(value(prefix)) / q(values whose string starts with prefix). Returns
++    ``tab[v][t]`` = 11 probabilities (digits 0-9, then "ends here") for t = 0..len(str(v)). This is the same target the
++    token arm gets from coord_soft_sigma, on the digit vocabulary (the control for "does the soft target need a ruler").
++    """
++    key = (float(sigma), int(n_max), int(frame), str(shape))
++    if key in _DIGIT_TREE_CACHE:
++        return _DIGIT_TREE_CACHE[key]
++    vals = torch.arange(n_max + 1, dtype=torch.float64)
++    strs = [str(v) for v in range(n_max + 1)]
++    # width per centre: `frame` >= 0 keeps a one-hot target for labels within that many ticks of the image frame;
++    # shape "laplace" = exp(-|d| / sigma) (peaked, heavy tails), "gauss" = exp(-d^2 / 2 sigma^2). Same rule as the ruler.
++    sig = torch.full((n_max + 1, 1), max(float(sigma), 1e-6), dtype=torch.float64)
++    if frame >= 0:
++        sig[(vals <= frame) | (vals >= n_max - frame)] = 1e-2
++    z = (vals[None] - vals[:, None]).abs() / sig  # [centre, value]
++    q = torch.exp(-z) if shape == "laplace" else torch.exp(-0.5 * z**2)
++    q = q / q.sum(-1, keepdim=True)
++    prefixes = sorted({st[:k] for st in strs for k in range(len(st) + 1)})
++    pid = {pf: i for i, pf in enumerate(prefixes)}
++    member = torch.zeros(len(prefixes), n_max + 1, dtype=torch.float64)
++    for v, st in enumerate(strs):
++        for k in range(len(st) + 1):
++            member[pid[st[:k]], v] = 1.0
++    mass = q @ member.T  # [centre, prefix]: target mass on the values that start with the prefix
++    tab = []
++    for v, st in enumerate(strs):
++        rows = torch.zeros(len(st) + 1, 11, dtype=torch.float64)
++        for t in range(len(st) + 1):
++            pf = st[:t]
++            tot = mass[v, pid[pf]]
++            for d in range(10):
++                j = pid.get(pf + str(d))
++                if j is not None:
++                    rows[t, d] = mass[v, j] / tot
++            if pf in pid and pf != "" and str(int(pf)) == pf:
++                rows[t, 10] = q[v, int(pf)] / tot
++        tab.append(rows.float())
++    _DIGIT_TREE_CACHE[key] = tab
++    return tab
++
++
++def _digit_runs(row: list, digit_ids: list, key_ids: list, skip_prev_id: int, ignore_index: int = IGNORE_INDEX) -> list:
++    """Coordinate numbers in one label row of the digit arm: (start, end, value) of every run of digit tokens after the
++    box key, skipping the "_1000" of the later keys (runs preceded by ``skip_prev_id``). ``end`` is the terminator."""
++    dig = {t: k for k, t in enumerate(digit_ids)}
++    n, m = len(row), len(key_ids)
++    start = next((i + m for i in range(n - m + 1) if row[i : i + m] == key_ids), -1)
++    if start < 0:
++        return []
++    out, t = [], start
++    while t < n:
++        if row[t] not in dig:
++            t += 1
++            continue
++        e = t
++        while e < n and row[e] in dig:
++            e += 1
++        st = "".join(str(dig[x]) for x in row[t:e])
++        if row[t - 1] != skip_prev_id and e < n and row[e] != ignore_index and str(int(st)) == st and int(st) <= 1000:
++            out.append((t, e, int(st)))
++        t = e
++    return out
++
++
++def _box_ruler_scores(z, q, rign_weight, window_weight):
++    """z and q have shape [boxes, 4, bins]. Return per-edge RPS and summed extra log scores."""
++    prob = z.softmax(-1)
++    target_cdf = q.cumsum(-1)[..., :-1]
++    rps = (prob.cumsum(-1)[..., :-1] - target_cdf).square().mean(-1)
++    extra = z.new_zeros(())
++    if rign_weight:
++        # Compute both tails in log space, including the right tail of the soft target.
++        left = z.logcumsumexp(-1)[..., :-1]
++        right = z.flip([-1]).logcumsumexp(-1).flip([-1])[..., 1:]
++        odds = left - right
++        target_sf = q.flip([-1]).cumsum(-1).flip([-1])[..., 1:]
++        score = target_cdf * F.softplus(-odds) + target_sf * F.softplus(odds)
++        extra = extra + rign_weight * score.mean(-1).sum()
++    if window_weight:
++        # All K+20 possible jittered observations are kept, including the tails beyond both endpoints.
++        width = 21
++        padding = (width - 1, width - 1)
++        x1 = z[:, 0]
++        windows = F.pad(x1, padding, value=-float("inf")).unfold(-1, width, 1)
++        log_mass = windows.logsumexp(-1) - x1.logsumexp(-1, keepdim=True)
++        observation_q = F.pad(q[:, 0], padding).unfold(-1, width, 1).mean(-1)
++        # The log score differs from CE(Uq, Up) by the constant -log(width).
++        extra = extra - window_weight * (observation_q * log_mass).sum()
++    return rps, extra
++
++
++def ntl_loss_func(
++    outputs,
++    labels: "torch.Tensor",
++    num_items_in_batch: Optional["torch.Tensor"] = None,
++    *,
++    ntl_weight: float = 0.25,
++    coord_lo: int = 0,
++    coord_hi: int = 0,
++    ignore_index: int = IGNORE_INDEX,
++    coord_soft_sigma: float = 0.0,
++    ntl_target_sigma: float = 0.0,
++    ntl_rps: bool = False,
++    ntl_rps_box_only: bool = False,
++    ntl_box_rign_weight: float = 0.0,
++    ntl_x1_window_weight: float = 0.0,
++    ntl_scale_ref: float = 0.0,
++    ntl_eiou_weight: float = 0.0,
++    coord_noise_sigma: float = 0.0,
++    ntl_pyramid: float = 0.0,
++    coord_grid_weight: float = 0.0,
++    coord_grid_step: int = 10,
++    coord_grid_box_only: bool = False,
++    coord_annot: Optional[dict] = None,
++    coord_annot_sigma0: float = 2.0,
++    coord_annot_kappa: float = 0.75,
++    coord_annot_sigma_max: float = 12.0,
++    coord_annot_beta: float = 0.0,
++    coord_annot_point_sigma: float = 5.0,
++    coord_soft_frame: int = -1,
++    coord_soft_shape: str = "gauss",
++    coord_ce_block_only: bool = False,
++    coord_text_mask: bool = False,
++    coord_read_digits: bool = False,
++    digit_soft_sigma: float = 0.0,
++    digit_ids: Optional[list] = None,
++    digit_key_ids: Optional[list] = None,
++    digit_skip_prev_id: int = -1,
++):
++    r"""Cross-entropy plus Number Token Loss (NTL).
++
++    Variants (all off by default = the original NTL): ntl_target_sigma (W1 to a Gaussian target), ntl_rps (squared
++    CDF gap), ntl_scale_ref (IoU-aware per-coordinate weight ref/side). See the branch comments.
++
++    coord_soft_sigma > 0 (added 2026-11-30): at coordinate positions the one-hot CE is replaced by CE to a
++    Gaussian target N(target, sigma^2) over the coord block (annotator-noise-aware labels). Rationale and
++    measurements (internal notes; one-hot CE has no dead band: ~equal gradient at 0 and
++    200 bins offset, drives memorisation of annotation noise and over-confident coord beliefs).
++
++    ``total = CE + ntl_weight * NTL``.
++
++    CE is the standard next-token loss over the full vocabulary. NTL acts only where the
++    target token is a coordinate token in the contiguous block ``[coord_lo, coord_hi]``
++    (value(id) = id - coord_lo). For each such position we take the softmax over just the
++    coordinate columns (a distribution over the ordered bins 0..1000) and penalise the
++    Wasserstein-1 distance to the one-hot target, which for a point-mass target equals
++    ``E_p[|bin - target|]`` — the expected absolute coordinate error, normalised to [0, 1]
++    by the axis length. This makes predicting 199 for target 200 cheap and 800 expensive,
++    unlike plain CE.
++
++    A differentiable geometric (DIoU) term used to live here as a third summand. It was
++    removed on 2026-07-29: a clean A/B on Qwen3.5-2B under the SOTA conditions scored
++    80.77 vs 80.90 bbox IoU, i.e. -0.13 with CI [-0.77, +0.50] — a tie, matching the
++    literature ceiling of ~1 AP for loss-side changes. ``expected_box_iou`` survives it as
++    a pure diagnostic; it never contributed to the gradient.
++
++    Both terms are normalised by the SAME denominator so that summing micro-batch losses
++    stays correct and the effective weight does not scale with
++    ``gradient_accumulation_steps``.
++    """
++    logits = outputs.get("logits")
++    if logits is None:
++        return outputs.get("loss", torch.tensor(0.0))
++
++    vocab_size = logits.size(-1)
++    labels = torch.nn.functional.pad(labels, (0, 1), value=ignore_index)
++    shift_labels_2d = labels[..., 1:].contiguous().to(logits.device)  # [B, T], for the box_IoU log
++    if logits.size(1) < shift_labels_2d.size(1):  # logits_to_keep: logits cover only the last K positions
++        shift_labels_2d = shift_labels_2d[:, -logits.size(1):].contiguous()
++    if coord_read_digits and coord_lo >= 0 and digit_ids:
++        # Ruler head on a digit reader (2026-12-04). The sequence carries the coordinate as its digit string
++        # (so a written value is READ through the pretrained digit pathway), but the value is DECIDED on the ruler: the
++        # position that predicts the first digit gets the target <coord_v> (soft target / NTL / CDF-IoU apply unchanged
++        # below), the positions that predict the remaining digits are not supervised (decoding writes the digits of the
++        # decision, eval_arm --ruler-digits), the terminator keeps its CE. The 1,001 rows are then pure output rows.
++        lab = shift_labels_2d.clone()
++        for b in range(lab.size(0)):
++            for t0, e, v in _digit_runs(lab[b].tolist(), digit_ids, digit_key_ids, digit_skip_prev_id, ignore_index):
++                lab[b, t0] = coord_lo + v
++                if e > t0 + 1:
++                    lab[b, t0 + 1 : e] = ignore_index
++        shift_labels_2d = lab
++    shift_labels = shift_labels_2d.view(-1)
++    logits_3d = logits  # [B, T, V], for the box_IoU log (kept in model dtype)
++    # Memory (2026-11-30): only supervised positions are upcast to fp32. Casting the full [T, V] logits
++    # (T ~ 6k image+text tokens, V ~ 249k) needs ~6 GB and OOMs on 24 GB cards; the loss value is unchanged.
++    valid_full = shift_labels != ignore_index
++    logits = logits.reshape(-1, vocab_size)[valid_full].float()
++    shift_labels = shift_labels[valid_full]
++
++    valid_mask = shift_labels != ignore_index
++    if coord_text_mask and coord_lo >= 0:
++        # Partitioned softmax (2026-12-04). Measured on dev: token arms answer the question 0.8-1.8 points
++        # worse than the digit arm (VQA accuracy; rows-first sLPFT -3.0), and in a tied table every new row receives a
++        # push-away gradient at EVERY supervised text position (Press & Wolf 2017; rare-token degeneration, Yu et al.
++        # 2022). Here a text position does not see the 1,001 coordinate rows at all: no competition with the words, no
++        # push-away on the rows. Coordinate positions keep the full vocabulary (the model still learns THAT a coordinate
++        # comes there). Inference must then forbid coordinate tokens outside coordinate slots (eval_arm --coord-grammar).
++        tpos = valid_mask & ((shift_labels < coord_lo) | (shift_labels > coord_hi))
++        if bool(tpos.any()):
++            col = torch.zeros(vocab_size, dtype=torch.bool, device=logits.device)
++            col[coord_lo : coord_hi + 1] = True
++            logits = logits.masked_fill(tpos[:, None] & col[None, :], float("-inf"))
++    # These variants reuse the exact target of the existing full-vocabulary CE branch.
++    if ntl_rps_box_only and (not ntl_rps or ntl_target_sigma or ntl_scale_ref):
++        raise ValueError("Box-only RPS needs ntl_rps and uses the CE target and uniform threshold weights.")
++    if (ntl_box_rign_weight or ntl_x1_window_weight) and not ntl_rps_box_only:
++        raise ValueError("The box RIGN and x1 window terms need ntl_rps_box_only.")
++    soft_q = None
++    # Dual soft targets (2026-12-06): in a Dual run (coordinate block present) a DIGIT record has no coordinate-token
++    # target; with digit_soft_sigma > 0 it takes the digit-tree soft target below instead of one-hot CE. Off unless
++    # digit_soft_sigma > 0 together with the coord block (digit_soft_with_coord); every existing arm is unchanged.
++    if digit_soft_sigma > 0 and coord_lo >= 0 and shift_labels_2d.size(0) != 1:
++        # the record kind is read from the whole batch: it is only well defined with one record per batch (bs 1, no packing)
++        raise ValueError("digit_soft_with_coord needs per_device_train_batch_size: 1 and no packing.")
++    dual_digit_soft = bool(digit_soft_sigma > 0 and coord_lo >= 0 and digit_ids is not None
++                           and not bool((valid_mask & (shift_labels >= coord_lo) & (shift_labels <= coord_hi)).any()))
++    if coord_annot is not None:
++        # Annotator-aware ruler targets (2026-12-03). Each image was drawn by two annotators on a 400 x 500 canvas; the
++        # official box is one of the two. Measured on dev: where the two agree on the region, their edges still differ by
++        # a median of 4 ticks (10% of edges: > 21), and the model's edge error tracks that gap bin by bin. One-hot CE on
++        # 1,001 bins therefore asks for precision the labels do not have (memorised, over-confident spikes).
++        # Target for a box edge = Gaussian centred on the official edge whose width follows THIS edge's annotator gap:
++        #   sigma = min(sqrt(sigma0^2 + (kappa * |gap|)^2), sigma_max)        (annotators agree: IoU >= 0.5)
++        # so crisp edges stay sharp and ambiguous ones are soft; the kernel is symmetric, the median stays on the label.
++        # When the annotators chose different regions (IoU < 0.5) and beta > 0, the target is the two-mode mixture
++        #   (1 - beta) * N(official, sigma0) + beta * N(other annotator, sigma0),
++        # i.e. the label keeps the majority but the model is not forced to deny the second reading of the image.
++        # Click points (coordinates after the first four) get a fixed width; samples without a record get sigma0.
++        cmask = valid_mask & (shift_labels >= coord_lo) & (shift_labels <= coord_hi)
++        other = shift_labels.masked_fill(cmask, ignore_index)
++        ce_sum = F.cross_entropy(logits, other, ignore_index=ignore_index, reduction="sum")
++        if cmask.any():
++            nb = coord_hi - coord_lo + 1
++            logp = torch.log_softmax(logits[cmask], dim=-1)[:, coord_lo : coord_hi + 1]
++            tg = shift_labels[cmask] - coord_lo  # [M] bins
++            smp = torch.arange(shift_labels_2d.size(0), device=logits.device)[:, None].expand_as(shift_labels_2d)
++            smp = smp.reshape(-1)[valid_full][cmask]
++            sig = torch.full((tg.numel(),), float(coord_annot_sigma0), device=logits.device, dtype=logp.dtype)
++            beta = torch.zeros_like(sig)
++            alt = tg.clone()
++            for sidx in smp.unique():
++                idx = (smp == sidx).nonzero(as_tuple=True)[0]
++                if idx.numel() > 4:
++                    sig[idx[4:]] = coord_annot_point_sigma
++                rec = coord_annot.get(",".join(str(v) for v in tg[idx].tolist())) if idx.numel() >= 4 else None
++                _ANNOT_STAT["hit" if rec is not None else "miss"] += 1
++                if rec is None:
++                    continue
++                gap = torch.tensor(rec["d"], device=logits.device)
++                if rec["iou"] >= 0.5:
++                    sg = torch.sqrt(coord_annot_sigma0**2 + (coord_annot_kappa * gap.to(logp.dtype).abs()) ** 2)
++                    sig[idx[:4]] = sg.clamp(max=coord_annot_sigma_max)
++                elif coord_annot_beta > 0:
++                    beta[idx[:4]] = coord_annot_beta
++                    alt[idx[:4]] = (tg[idx[:4]] + gap).clamp(0, nb - 1)
++            kb = torch.arange(nb, device=logits.device, dtype=logp.dtype)
++            sig = sig.clamp_min(1e-2)  # 0 = one-hot
++
++            def _gauss(c):
++                q = torch.exp(-0.5 * ((kb[None] - c.to(logp.dtype)[:, None]) / sig[:, None]) ** 2)
++                return q / q.sum(-1, keepdim=True)
++
++            q = _gauss(tg)
++            if bool((beta > 0).any()):
++                q = (1 - beta)[:, None] * q + beta[:, None] * _gauss(alt)
++            soft_q = q
++            ce_sum = ce_sum - (q * logp).sum()
++    elif coord_soft_sigma > 0 and not dual_digit_soft:
++        cmask = valid_mask & (shift_labels >= coord_lo) & (shift_labels <= coord_hi)
++        other = shift_labels.masked_fill(cmask, ignore_index)
++        ce_sum = F.cross_entropy(logits, other, ignore_index=ignore_index, reduction="sum")
++        if cmask.any():
++            nb = coord_hi - coord_lo + 1
++            logp = torch.log_softmax(logits[cmask], dim=-1)[:, coord_lo : coord_hi + 1]
++            kb = torch.arange(nb, device=logits.device, dtype=logp.dtype)
++            tg = (shift_labels[cmask] - coord_lo).to(logp.dtype)
++            sig = torch.full_like(tg, float(coord_soft_sigma))
++            if coord_soft_frame >= 0:
++                # Frame-aware width (2026-12-04): a label within `coord_soft_frame` ticks of the image frame is
++                # an exact value (the region is cut by the frame; measured: sigma 5 moves 7% of such edges off the frame),
++                # so it keeps a one-hot target. Only interior labels, which carry the annotation noise, are widened.
++                sig = torch.where((tg <= coord_soft_frame) | (tg >= nb - 1 - coord_soft_frame), torch.full_like(tg, 1e-2), sig)
++            # Kernel shape (2026-12-04): the two annotators' interior edges differ like a Laplace law (peaked,
++            # heavy tails; median gap 9 ticks, 10% above 35), not like a Gaussian. "laplace" = exp(-|d| / sigma).
++            z = (kb[None] - tg[:, None]).abs() / sig[:, None]
++            q = torch.exp(-z) if coord_soft_shape == "laplace" else torch.exp(-0.5 * z**2)
++            q = q / q.sum(-1, keepdim=True)
++            soft_q = q
++            ce_sum = ce_sum - (q * logp).sum()
++    elif coord_noise_sigma > 0:
++        # Noise-channel likelihood (2026-12-03): the annotated bin y is a noisy copy of the true edge j,
++        # P(y | j) = K_sigma(y - j) (normalised over y). Coord CE becomes -log sum_j p(j) K(y | j): the model is rewarded
++        # for mass near y, but its optimum is the de-noised (sharp) edge, not the blurred target of soft-label CE.
++        cmask = valid_mask & (shift_labels >= coord_lo) & (shift_labels <= coord_hi)
++        other = shift_labels.masked_fill(cmask, ignore_index)
++        ce_sum = F.cross_entropy(logits, other, ignore_index=ignore_index, reduction="sum")
++        if cmask.any():
++            nb = coord_hi - coord_lo + 1
++            logp = torch.log_softmax(logits[cmask], dim=-1)[:, coord_lo : coord_hi + 1]  # full-vocab log p, block cols
++            kb = torch.arange(nb, device=logits.device, dtype=logp.dtype)
++            logk = -0.5 * ((kb[None, :] - kb[:, None]) / coord_noise_sigma) ** 2  # [y, j]
++            logk = logk - torch.logsumexp(logk, dim=0, keepdim=True)  # normalise over y for each true j
++            y = shift_labels[cmask] - coord_lo
++            ce_sum = ce_sum - torch.logsumexp(logp + logk[y], dim=-1).sum()
++    elif digit_soft_sigma > 0:
++        # Digit arm control (2026-12-04): the SAME Gaussian target over values that coord_soft_sigma puts on the ruler,
++        # written on the digit string by the chain rule (see _digit_tree_targets). Positions: every digit of every
++        # coordinate number after the box key, and the token that ends the number. Everything else keeps one-hot CE.
++        tab = _digit_tree_targets(digit_soft_sigma, frame=coord_soft_frame, shape=coord_soft_shape)
++        n_t = shift_labels_2d.size(1)
++        sub = torch.cumsum(valid_full.long(), 0) - 1  # flat [B * T] position -> row in `logits`
++        sel, cols, qs = [], [], []
++        for b in range(shift_labels_2d.size(0)):
++            runs = _digit_runs(shift_labels_2d[b].tolist(), digit_ids, digit_key_ids, digit_skip_prev_id, ignore_index)
++            _DIGIT_STAT["runs" if runs else "nokey"] += max(len(runs), 1)
++            for t0, e, v in runs:
++                term = int(shift_labels_2d[b, e])
++                for k in range(e - t0 + 1):
++                    sel.append(b * n_t + t0 + k)
++                    cols.append(list(digit_ids) + [term])
++                    qs.append(tab[v][k])
++        if sel:
++            rows = sub[torch.tensor(sel, device=logits.device)]
++            smask = torch.zeros_like(valid_mask)
++            smask[rows] = True
++            other = shift_labels.masked_fill(smask, ignore_index)
++            ce_sum = F.cross_entropy(logits, other, ignore_index=ignore_index, reduction="sum")
++            lp = torch.log_softmax(logits[rows], dim=-1).gather(1, torch.tensor(cols, device=logits.device))
++            ce_sum = ce_sum - (torch.stack(qs).to(lp) * lp).sum()
++        else:
++            ce_sum = F.cross_entropy(logits, shift_labels, ignore_index=ignore_index, reduction="sum")
++    elif coord_ce_block_only and coord_lo >= 0:
++        # Division of labour stated in the journal draft (Sec. 3.4), made literal (2026-12-04): at a coordinate position
++        # cross-entropy only decides THAT a coordinate token comes here (the log of the mass on the whole block); WHICH
++        # value is left entirely to the number token loss below. Every other position keeps ordinary cross-entropy.
++        cmask = valid_mask & (shift_labels >= coord_lo) & (shift_labels <= coord_hi)
++        other = shift_labels.masked_fill(cmask, ignore_index)
++        ce_sum = F.cross_entropy(logits, other, ignore_index=ignore_index, reduction="sum")
++        if cmask.any():
++            lsm = torch.log_softmax(logits[cmask], dim=-1)[:, coord_lo : coord_hi + 1]
++            ce_sum = ce_sum - torch.logsumexp(lsm, dim=-1).sum()
++    else:
++        ce_sum = F.cross_entropy(logits, shift_labels, ignore_index=ignore_index, reduction="sum")
++    if ntl_pyramid > 0:
++        # Pyramid log-score (2026-12-03): extra CE on the coord-block mass pooled into blocks of 4 / 16 / 64 bins, i.e. the
++        # coarse-to-fine signal digit strings get for free, on one atomic token. Same optimum as CE; data-efficiency only.
++        pm = valid_mask & (shift_labels >= coord_lo) & (shift_labels <= coord_hi)
++        if pm.any():
++            lp = torch.log_softmax(logits[pm], dim=-1)[:, coord_lo : coord_hi + 1]
++            y = shift_labels[pm] - coord_lo
++            for blk in (4, 16, 64):
++                nblk = (lp.size(-1) + blk - 1) // blk
++                pad = nblk * blk - lp.size(-1)
++                lpp = torch.nn.functional.pad(lp, (0, pad), value=float("-inf")).view(lp.size(0), nblk, blk)
++                ce_sum = ce_sum - ntl_pyramid * torch.logsumexp(lpp, -1).gather(1, (y // blk)[:, None]).sum()
++    if coord_grid_weight > 0:
++        # Grid log-score (2026-12-03; DFL-style two-node target, Li et al. 2020): extra CE on the coord-block mass
++        # projected onto nodes every `coord_grid_step` bins. Each bin shares its mass between its two neighbouring nodes
++        # by distance (triangular kernel) and the target bin is projected the same way. A sharp prediction on the target
++        # still minimises it (unlike a blurred soft label), while mass within one step of the target now earns credit:
++        # the 10-bin level of the precision ladder gets its own gradient on one atomic token. Interior targets only
++        # (frame ticks 0..5 / 995..1000 keep plain CE: a frame edge is an exact value, not a neighbourhood).
++        gm = valid_mask & (shift_labels >= coord_lo + 6) & (shift_labels <= coord_hi - 6)
++        if coord_grid_box_only:
++            # the box = the first four coordinate targets of a sample; the click points come after it
++            allc = valid_mask & (shift_labels >= coord_lo) & (shift_labels <= coord_hi)
++            smp = torch.arange(shift_labels_2d.size(0), device=logits.device)[:, None].expand_as(shift_labels_2d)
++            smp = smp.reshape(-1)[valid_full]
++            rank = torch.full_like(shift_labels, 4)
++            for s in smp.unique():
++                ms = allc & (smp == s)
++                rank[ms] = torch.arange(int(ms.sum()), device=logits.device, dtype=rank.dtype)
++            gm = gm & (rank < 4)
++        if gm.any():
++            # Log domain throughout (second researcher's check, 12-03): a probability floor on the projected mass
++            # zeroes this term's gradient exactly when the prediction is furthest from the target.
++            ltri = _grid_kernel(coord_hi - coord_lo + 1, coord_grid_step, logits.device, logits.dtype).log()  # [nodes, bins]
++            lp = torch.log_softmax(logits[gm], dim=-1)[:, coord_lo : coord_hi + 1]  # full-vocab log p, block columns
++            y = shift_labels[gm] - coord_lo
++            m0 = torch.div(y, coord_grid_step, rounding_mode="floor")
++            m1 = (m0 + 1).clamp_max(ltri.size(0) - 1)
++            f = (y - m0 * coord_grid_step).to(lp.dtype) / coord_grid_step  # share of the target on the upper node
++            ln0 = torch.logsumexp(lp + ltri[m0], dim=-1)  # log of the mass projected on the lower node
++            ln1 = torch.logsumexp(lp + ltri[m1], dim=-1)
++            ce_sum = ce_sum - coord_grid_weight * ((1 - f) * ln0 + f * ln1).sum()
++    if num_items_in_batch is not None:
++        denom = num_items_in_batch.to(logits.device) if torch.is_tensor(num_items_in_batch) else num_items_in_batch
++        ce = ce_sum / denom
++    else:
++        denom = valid_mask.sum().clamp(min=1)
++        ce = ce_sum / denom
++
++    eiou_term, eiou_mean = 0.0, float("nan")
++    box_log_term = 0.0
++    coord_mask = valid_mask & (shift_labels >= coord_lo) & (shift_labels <= coord_hi)
++    if coord_mask.any():
++        n_bins = coord_hi - coord_lo + 1
++        coord_logits = logits[coord_mask][:, coord_lo : coord_hi + 1]  # [M, n_bins]
++        probs = torch.softmax(coord_logits, dim=-1)
++        bins = torch.arange(n_bins, device=logits.device, dtype=probs.dtype)
++        targets = (shift_labels[coord_mask] - coord_lo).to(probs.dtype)
++        if ntl_rps_box_only:
++            # Screen records are unpacked, with bbox before clicks. Group within each sample after the label shift.
++            sample = torch.arange(shift_labels_2d.size(0), device=logits.device)[:, None].expand_as(shift_labels_2d)
++            sample = sample.reshape(-1)[valid_full][coord_mask]
++            _, counts = sample.unique_consecutive(return_counts=True)
++            starts = (counts.cumsum(0) - counts)[counts >= 4]
++            idx = starts[:, None] + torch.arange(4, device=logits.device)
++            if soft_q is None:
++                box_q = F.one_hot(targets[idx].long(), num_classes=n_bins).to(coord_logits.dtype)
++            else:
++                box_q = soft_q[idx]
++            wass, extra = _box_ruler_scores(coord_logits[idx], box_q, ntl_box_rign_weight, ntl_x1_window_weight)
++            box_log_term = extra / denom
++        elif ntl_target_sigma > 0 or ntl_rps:
++            # Distributional W1 ("ruler" variants, 2026-12-02). In 1-D, W1(p, q) = sum_k |F_p(k) - F_q(k)|,
++            # so with a point-mass q this equals E_p|k - c| (the plain branch below) exactly. ntl_target_sigma > 0 makes
++            # q a Gaussian of that width (annotator noise ~5 bins): the loss then has a dead band inside the noise.
++            # ntl_rps squares the CDF gap (ranked probability score), which keeps a gradient on far mass.
++            if ntl_target_sigma > 0:
++                q = torch.exp(-0.5 * ((bins[None] - targets[:, None]) / ntl_target_sigma) ** 2)
++                q = q / q.sum(-1, keepdim=True)
++            else:
++                q = (bins[None] == targets[:, None]).to(probs.dtype)
++            gap = torch.cumsum(probs, -1) - torch.cumsum(q, -1)
++            wass = (gap.square() if ntl_rps else gap.abs()).sum(-1) / (n_bins - 1)
++        else:
++            dist = (bins.unsqueeze(0) - targets.unsqueeze(1)).abs() / (n_bins - 1)  # [M, n_bins] in [0, 1]
++            wass = (probs * dist).sum(dim=-1)  # [M] per-coord normalized error E_p[|bin-target|]/(n_bins-1) in [0,1]
++        if ntl_scale_ref > 0:
++            # IoU-aware weight: one bin of edge error costs ~1/side of IoU, so weight each coordinate by ref/side of its
++            # sample's target box on the same axis (box = first 4 coords; coords alternate x, y). First-order IoU loss.
++            sample = torch.arange(shift_labels_2d.size(0), device=logits.device)[:, None].expand_as(shift_labels_2d)
++            sample = sample.reshape(-1)[valid_full][coord_mask]
++            w = torch.ones_like(wass)
++            for s in sample.unique():
++                idx = (sample == s).nonzero(as_tuple=True)[0]
++                if idx.numel() < 4:
++                    continue
++                t = targets[idx[:4]]
++                side = torch.stack([(t[2] - t[0]).abs(), (t[3] - t[1]).abs()]).clamp(min=1.0)  # x side, y side
++                axis = torch.arange(idx.numel(), device=logits.device) % 2
++                w[idx] = (ntl_scale_ref / side[axis]).clamp(0.5, 10.0)
++            wass = wass * w
++        # Normalize by the SAME denom as CE (num_items_in_batch) so summing micro-batch losses stays
++        # correct and the effective weight does NOT scale with gradient_accumulation_steps. This makes
++        # lambda mean "NTL gradient per coord position relative to CE's" -> lambda=1 is balanced.
++        ntl = wass.sum() / denom
++        mean_wass = wass.mean() if wass.numel() else wass.sum()
++        if ntl_eiou_weight > 0:
++            # CDF-IoU (2026-12-03): exact expected (G)IoU of the box read through the ruler's CDFs.
++            # Ordered bins give F(t) = P(c <= t); with x1, x2 independent, P(t in [x1, x2)) = F_x1(t) * (1 - F_x2(t)),
++            # so E[overlap], E[length] and E[enclosing length] per axis are sums over t, and E[I], E[U], E[C] are
++            # products over the two axes. Loss = -log(E[I]/E[U]) + (E[C] - E[U]) / E[C], per box (= first 4 coords).
++            # Log form keeps CE-strength gradients; a small box sums few cells, so its gradient is larger (box units).
++            sample = torch.arange(shift_labels_2d.size(0), device=logits.device)[:, None].expand_as(shift_labels_2d)
++            sample = sample.reshape(-1)[valid_full][coord_mask]
++            _, cnt = sample.unique_consecutive(return_counts=True)
++            st = (cnt.cumsum(0) - cnt)[cnt >= 4]
++            if st.numel() > 0:
++                idx = st[:, None] + torch.arange(4, device=logits.device)  # [nb, 4] -> x1, y1, x2, y2
++                P = probs[idx]  # [nb, 4, n_bins]
++                g = targets[idx]  # [nb, 4]
++                Fc = P.cumsum(-1)[..., :-1]  # F(t), t = 0 .. n_bins - 2 (cells [t, t + 1))
++                t = torch.arange(n_bins - 1, device=logits.device, dtype=probs.dtype)
++
++                def _axis(a, b):
++                    Fa, Sb = Fc[:, a], 1 - Fc[:, b]
++                    cell = Fa * Sb
++                    lo, hi = g[:, a, None], g[:, b, None]
++                    ov = (cell * ((t >= lo) & (t < hi))).sum(-1)
++                    ln = cell.sum(-1)
++                    enc = (hi - lo).squeeze(-1) + (Sb * (t >= hi)).sum(-1) + (Fa * (t < lo)).sum(-1)
++                    return ov, ln, enc
++
++                ox, wx, cx = _axis(0, 2)
++                oy, wy, cy = _axis(1, 3)
++                area = (g[:, 2] - g[:, 0]).clamp(min=1) * (g[:, 3] - g[:, 1]).clamp(min=1)
++                inter = ox * oy
++                union = area + wx * wy - inter
++                enclose = cx * cy
++                eiou = inter / (union + 1e-6)
++                l_box = -eiou.clamp_min(1e-6).log() + (enclose - union) / (enclose + 1e-6)
++                eiou_term = ntl_eiou_weight * l_box.sum() / denom
++                eiou_mean = float(eiou.detach().mean())
++    else:
++        ntl = torch.zeros((), device=logits.device, dtype=logits.dtype)
++        mean_wass = ntl
++
++    view_term = outputs.get("round12_aux_sum")
++    if view_term is not None:
++        view_term = view_term / denom
++
++    if _NTL_DEBUG["n"] < 10 or _NTL_DEBUG["n"] % _NTL_LOG_EVERY == 0:
++        n_coord = int(coord_mask.sum())
++        msg = (
++            f"[NTL] call~{_NTL_DEBUG['n']}: CE={ce.item():.4f}  NTL_term={ntl.item():.5f}  "
++            f"lambda*NTL={ntl_weight * ntl.item():.5f}  mean_coord_err={mean_wass.item():.4f}  (coords={n_coord})"
++        )
++        # box_IoU is the number that says whether the boxes are actually converging, which a
++        # falling total loss does not. Diagnostic only — it is computed under no_grad and is not
++        # part of the returned loss.
++        box_iou, n_boxes = (expected_box_iou(logits_3d, shift_labels_2d, coord_lo, coord_hi)
++                            if coord_lo >= 0 else (float("nan"), 0))  # CE_ONLY_NO_COORD_BLOCK (digit arm)
++        eiou_v = float(eiou_term) if not torch.is_tensor(eiou_term) else eiou_term.item()
++        msg += f"  CDF-IoU: E[IoU]={eiou_mean:.4f} term={eiou_v:.5f}"
++        if coord_annot is not None:
++            msg += f"  annot records: hit={_ANNOT_STAT['hit']} miss={_ANNOT_STAT['miss']}"
++        if digit_soft_sigma > 0:
++            msg += f"  digit soft targets: numbers={_DIGIT_STAT['runs']} rows without box key={_DIGIT_STAT['nokey']}"
++        box_log_value = box_log_term.item() if torch.is_tensor(box_log_term) else box_log_term
++        if ntl_rps_box_only:
++            msg += f"  box RPS={ntl.item():.5f}  extra box log score={box_log_value:.5f}"
++        total = ce.item() + ntl_weight * ntl.item() + eiou_v + box_log_value
++        if view_term is not None:
++            total += view_term.item()
++            msg += f"  Round 12 view loss={view_term.item():.5f}"
++        msg += (
++            f"\n[IoU] box_IoU={box_iou:.4f}  boxes={n_boxes}  "
++            f"share: CE={ce.item() / total if total else 0:.1%} "
++            f"NTL={ntl_weight * ntl.item() / total if total else 0:.1%}"
++        )
++        logger.info_rank0(msg)
++    _NTL_DEBUG["n"] += 1
++
++    loss = ce + ntl_weight * ntl + eiou_term + box_log_term
++    return loss if view_term is None else loss + view_term
++
++
++_NTL_DEBUG = {"n": 0}
++# Log the first 10 calls, then every Nth. Set NTL_LOG_EVERY=1 to trace every micro-batch
++# when validating a loss change.
++_NTL_LOG_EVERY = max(1, int(os.environ.get("NTL_LOG_EVERY", "40")))
++
++
+ def asft_loss_func(
+     outputs,
+     labels: torch.Tensor,
+diff -ruN a/src/llamafactory/train/tuner.py b/src/llamafactory/train/tuner.py
+--- a/src/llamafactory/train/tuner.py
++++ b/src/llamafactory/train/tuner.py
+@@ -172,6 +172,34 @@
+         model = model.to(output_dtype)
+         logger.info_rank0(f"Convert model dtype to: {output_dtype}.")
+ 
++    # If input/output embeddings diverged (e.g. LoRA modules_to_save trained separate
++    # copies of embed_tokens and lm_head on a tied-embeddings base), the config MUST
++    # stop claiming tie_word_embeddings: engines that honor the config (vLLM, SGLang)
++    # would otherwise silently reuse embed_tokens as the output head and drop the
++    # trained lm_head. HF transformers merely warns; vLLM produces garbage.
++    input_emb = model.get_input_embeddings()
++    output_emb = model.get_output_embeddings()
++    if (
++        input_emb is not None
++        and output_emb is not None
++        and getattr(input_emb, "weight", None) is not None
++        and getattr(output_emb, "weight", None) is not None
++        and input_emb.weight.data_ptr() != output_emb.weight.data_ptr()
++        and not torch.equal(input_emb.weight, output_emb.weight)
++    ):
++        text_config = model.config.get_text_config()
++        configs_to_untie = [model.config] if text_config is model.config else [model.config, text_config]
++        for cfg in configs_to_untie:
++            if getattr(cfg, "tie_word_embeddings", None):
++                setattr(cfg, "tie_word_embeddings", False)
++
++        if hasattr(model, "_tied_weights_keys"):
++            model._tied_weights_keys = None
++
++        logger.warning_rank0(
++            "Input and output embeddings differ after merging; setting tie_word_embeddings=False in the exported config."
++        )
++
+     # Prepare save arguments (safe_serialization removed in transformers v5.0.0)
+     save_kwargs = {
+         "save_directory": model_args.export_dir,

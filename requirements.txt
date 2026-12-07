@@ -1,0 +1,39 @@
+# Versions of the environment used for the paper's runs (Python 3.12, CUDA 13.0 build of PyTorch).
+# Install PyTorch first for your CUDA version (https://pytorch.org/get-started/locally/), then:
+#   pip install -r requirements.txt
+#   pip install --no-deps -e third_party/LlamaFactory
+# The vendored LlamaFactory declares older upper bounds (transformers <= 5.6.0, peft <= 0.18.1, ...); the scripts set
+# DISABLE_VERSION_CHECK=1 and were run with the versions below.
+torch==2.11.0
+torchvision==0.26.0
+torchaudio==2.11.0
+transformers==5.23.0
+tokenizers==0.23.3
+huggingface_hub==2.4.0
+safetensors==0.8.0
+accelerate==1.16.0
+peft==0.21.3
+trl==0.24.0
+datasets==5.2.0
+numpy==2.3.5
+scipy==1.18.1
+pandas==3.1.1
+matplotlib==3.11.2
+pillow==13.0.0
+einops==0.8.2
+sentencepiece==0.2.3
+tiktoken==0.14.0
+av==19.0.2
+fire==0.7.1
+omegaconf==2.4.0
+packaging==26.3
+protobuf==7.36.2
+pydantic==2.14.3
+PyYAML==6.0.3
+regex==2026.11.15
+tqdm==4.70.1
+tyro==1.0.17
+termcolor==3.3.0
+rich==15.0.0
+# tests
+pytest

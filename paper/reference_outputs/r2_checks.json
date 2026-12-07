@@ -1,0 +1,139 @@
+{
+ "a median-mode proxy test B CE": [
+  0.99,
+  0.76,
+  1.22,
+  2373
+ ],
+ "e truncated expectation - median test B CE": [
+  0.06,
+  0.02,
+  0.11,
+  2373
+ ],
+ "a median-mode proxy test Ann": [
+  0.84,
+  0.6,
+  1.08,
+  2373
+ ],
+ "e truncated expectation - median test Ann": [
+  0.03,
+  -0.01,
+  0.06,
+  2373
+ ],
+ "a median-mode proxy test Dual": [
+  0.72,
+  0.51,
+  0.95,
+  2373
+ ],
+ "e truncated expectation - median test Dual": [
+  0.04,
+  0.0,
+  0.08,
+  2373
+ ],
+ "b median closer to reference when median != mode (split, not split)": {
+  "True": [
+   928,
+   1524,
+   60.9
+  ],
+  "False": [
+   1614,
+   2658,
+   60.7
+  ]
+ },
+ "c gain by far-mass quartile": [
+  [
+   0.0,
+   0.372,
+   [
+    -0.11,
+    -0.44,
+    0.28,
+    593
+   ]
+  ],
+  [
+   0.372,
+   0.572,
+   [
+    0.48,
+    0.11,
+    0.89,
+    593
+   ]
+  ],
+  [
+   0.572,
+   0.717,
+   [
+    0.71,
+    0.03,
+    1.43,
+    593
+   ]
+  ],
+  [
+   0.717,
+   0.945,
+   [
+    1.99,
+    0.65,
+    3.34,
+    594
+   ]
+  ]
+ ],
+ "d far peak is a digit alias of the mode (split coords, alias, random-value alias)": [
+  1787,
+  10,
+  6
+ ],
+ "f 90% interval vs digits CE, Dual": [
+  0.23,
+  -0.44,
+  0.9,
+  2373
+ ],
+ "f 90% interval vs digits CE, Ann": [
+  -0.16,
+  -0.84,
+  0.51,
+  2373
+ ],
+ "f 90% interval vs digits CE, B median": [
+  -0.59,
+  -1.29,
+  0.09,
+  2373
+ ],
+ "g mask IoU median - mode test B": [
+  0.53,
+  0.18,
+  0.87,
+  2373
+ ],
+ "h screen mean of boxes - one view": [
+  0.24,
+  -0.04,
+  0.53,
+  3000
+ ],
+ "h screen mixture - mean of boxes": [
+  0.9,
+  0.68,
+  1.12,
+  3000
+ ],
+ "h screen box median - one view": [
+  0.78,
+  0.51,
+  1.06,
+  3000
+ ]
+}

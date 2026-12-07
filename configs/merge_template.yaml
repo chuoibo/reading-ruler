@@ -1,0 +1,20 @@
+# Merge settings used by scripts/merge.sh (same keys as for the paper's models). Placeholders:
+#   ${BASE_MODEL}   base checkpoint (Qwen/Qwen3.5-2B or a local copy)
+#   ${ADAPTER_DIR}  LoRA adapter directory (e.g. the unzipped released adapter)
+#   ${EXPORT_DIR}   where the merged checkpoint is written
+# Run from the repository root (new_special_tokens_config is a relative path), for example:
+#   PYTHONPATH=third_party/LlamaFactory/src python -c "import sys; sys.argv=['merge', 'merge.yaml']; \
+#     from llamafactory.train.tuner import export_model; export_model()"
+model_name_or_path: ${BASE_MODEL}
+adapter_name_or_path: ${ADAPTER_DIR}
+template: qwen3_5_nothink
+finetuning_type: lora
+trust_remote_code: true
+export_dir: ${EXPORT_DIR}
+export_size: 5
+export_device: cpu
+export_legacy_format: false
+# Ruler (coordinate-token) models only; leave these three lines out for digit-string models.
+new_special_tokens_config: configs/coord_tokens_desc.yaml
+init_special_tokens: desc_init
+resize_vocab: true

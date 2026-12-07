@@ -1,0 +1,47 @@
+# Screen (25% of the training records, scored on dev + dev2), Fig. 2, right panel: ruler, sigma 2 + ranked probability score on the box edges.
+model_name_or_path: ${BASE_MODEL}
+image_max_pixels: 6553600
+video_max_pixels: 16384
+trust_remote_code: true
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 32
+lora_target: all
+lora_dropout: 0.05
+dataset_dir: ${DATA_DIR}/lf
+media_dir: ${DATA_DIR}
+template: qwen3_5_nothink
+cutoff_len: 6144
+preprocessing_num_workers: 8
+dataloader_num_workers: 3
+overwrite_cache: false
+logging_steps: 10
+save_only_model: false   # keep optimizer state so an interrupted run resumes exactly
+plot_loss: true
+overwrite_output_dir: false
+report_to: none
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 32
+learning_rate: 5.0e-4
+num_train_epochs: 4.0
+lr_scheduler_type: cosine
+optim: adamw_torch
+bf16: true
+gradient_checkpointing: true
+ddp_timeout: 180000000
+seed: 42
+new_special_tokens_config: configs/coord_tokens_desc.yaml
+init_special_tokens: desc_init
+resize_vocab: true
+use_ntl_loss: true
+train_only_new_token_embeddings: false   # token configs: rows set by COORD_TRAINABLE_TOKENS (scripts/train.sh)
+warmup_steps: 29
+save_steps: 74
+save_total_limit: 4
+output_dir: ${OUT_DIR}/sR11RPS/lora
+coord_soft_sigma: 2.0
+ntl_loss_weight: 4.0
+ntl_rps: true
+ntl_rps_box_only: true
+dataset: screen_tokens

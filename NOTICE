@@ -1,0 +1,5 @@
+This repository contains a modified copy of LlamaFactory (https://github.com/hiyouga/LLaMA-Factory) in
+third_party/LlamaFactory, licensed under the Apache License, Version 2.0. See third_party/LlamaFactory/LICENSE and
+third_party/LlamaFactory/NOTICE.md (base commit and list of modifications).
+
+The VizWiz data and the Qwen3.5-2B weights are not included and are subject to their own terms.

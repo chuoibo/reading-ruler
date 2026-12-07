@@ -221,3 +221,21 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- this repository: no data, no model files, no predictions ----
+/data/
+/outputs/
+/models/
+/saves/
+*.zip
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.jsonl
+paper/results/
+paper/figures/*.png
+paper/figures/*.pdf
+paper/tables/

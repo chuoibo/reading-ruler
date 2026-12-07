@@ -1,0 +1,488 @@
+{
+ "n": 3000,
+ "n_agree": 2397,
+ "n_disagree": 533,
+ "rows": {
+  "sA": {
+   "what": "digits + CE",
+   "pooled": 75.25,
+   "dev": 74.07,
+   "dev2": 75.84,
+   "d_vs_sA": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "d_vs_sDual2": [
+    -0.95,
+    -1.71,
+    -0.25
+   ],
+   "agree_official": 79.59,
+   "agree_other": 77.73,
+   "disagree_official": 55.1,
+   "disagree_other": 34.47
+  },
+  "sAsoft2": {
+   "what": "digits + sigma2 (digit tree)",
+   "pooled": 75.64,
+   "dev": 74.85,
+   "dev2": 76.04,
+   "d_vs_sA": [
+    0.39,
+    -0.27,
+    1.01
+   ],
+   "d_vs_sDual2": [
+    -0.56,
+    -1.29,
+    0.14
+   ],
+   "agree_official": 79.56,
+   "agree_other": 77.8,
+   "disagree_official": 57.55,
+   "disagree_other": 34.29
+  },
+  "sB@median": {
+   "what": "tokens + CE",
+   "pooled": 73.81,
+   "dev": 73.01,
+   "dev2": 74.21,
+   "d_vs_sA": [
+    -1.44,
+    -2.19,
+    -0.66
+   ],
+   "d_vs_sDual2": [
+    -2.39,
+    -3.11,
+    -1.68
+   ],
+   "agree_official": 77.92,
+   "agree_other": 76.56,
+   "disagree_official": 54.42,
+   "disagree_other": 32.87
+  },
+  "sSoft2@median": {
+   "what": "tokens + sigma2",
+   "pooled": 75.17,
+   "dev": 74.59,
+   "dev2": 75.46,
+   "d_vs_sA": [
+    -0.08,
+    -0.81,
+    0.62
+   ],
+   "d_vs_sDual2": [
+    -1.03,
+    -1.71,
+    -0.37
+   ],
+   "agree_official": 79.38,
+   "agree_other": 77.66,
+   "disagree_official": 55.4,
+   "disagree_other": 34.14
+  },
+  "sDual2@median": {
+   "what": "tokens sigma2 + digit view (ours)",
+   "pooled": 76.2,
+   "dev": 76.11,
+   "dev2": 76.25,
+   "d_vs_sA": [
+    0.95,
+    0.19,
+    1.7
+   ],
+   "d_vs_sDual2": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "agree_official": 79.99,
+   "agree_other": 78.12,
+   "disagree_official": 58.56,
+   "disagree_other": 30.95
+  },
+  "sDualAnn@median": {
+   "what": "sibling: annotator-aware sigma",
+   "pooled": 75.39,
+   "dev": 74.92,
+   "dev2": 75.63,
+   "d_vs_sA": [
+    0.14,
+    -0.59,
+    0.85
+   ],
+   "d_vs_sDual2": [
+    -0.81,
+    -1.49,
+    -0.17
+   ],
+   "agree_official": 79.12,
+   "agree_other": 77.27,
+   "disagree_official": 57.77,
+   "disagree_other": 31.92
+  },
+  "sDualS2@median": {
+   "what": "sigma2 on both views",
+   "pooled": 75.63,
+   "dev": 74.47,
+   "dev2": 76.21,
+   "d_vs_sA": [
+    0.38,
+    -0.3,
+    1.09
+   ],
+   "d_vs_sDual2": [
+    -0.57,
+    -1.24,
+    0.06
+   ],
+   "agree_official": 79.73,
+   "agree_other": 77.95,
+   "disagree_official": 56.38,
+   "disagree_other": 32.71
+  },
+  "sOrd@median": {
+   "what": "ordinal head",
+   "pooled": 73.83,
+   "dev": 72.19,
+   "dev2": 74.65,
+   "d_vs_sA": [
+    -1.42,
+    -2.12,
+    -0.72
+   ],
+   "d_vs_sDual2": [
+    -2.37,
+    -3.02,
+    -1.69
+   ],
+   "agree_official": 78.2,
+   "agree_other": 76.93,
+   "disagree_official": 53.5,
+   "disagree_other": 34.66
+  },
+  "sNTLs3@median": {
+   "what": "tokens + NTL",
+   "pooled": 73.72,
+   "dev": 72.28,
+   "dev2": 74.43,
+   "d_vs_sA": [
+    -1.54,
+    -2.3,
+    -0.79
+   ],
+   "d_vs_sDual2": [
+    -2.49,
+    -3.21,
+    -1.8
+   ],
+   "agree_official": 78.05,
+   "agree_other": 76.63,
+   "disagree_official": 53.61,
+   "disagree_other": 33.83
+  },
+  "sSoft2N3@median": {
+   "what": "sigma2 + NTL",
+   "pooled": 73.95,
+   "dev": 72.64,
+   "dev2": 74.61,
+   "d_vs_sA": [
+    -1.3,
+    -2.02,
+    -0.55
+   ],
+   "d_vs_sDual2": [
+    -2.25,
+    -2.98,
+    -1.51
+   ],
+   "agree_official": 78.69,
+   "agree_other": 77.01,
+   "disagree_official": 52.22,
+   "disagree_other": 35.11
+  },
+  "sFour2@median": {
+   "what": "Fourier input",
+   "pooled": 74.84,
+   "dev": 73.24,
+   "dev2": 75.63,
+   "d_vs_sA": [
+    -0.41,
+    -1.18,
+    0.32
+   ],
+   "d_vs_sDual2": [
+    -1.36,
+    -2.05,
+    -0.68
+   ],
+   "agree_official": 78.93,
+   "agree_other": 77.12,
+   "disagree_official": 55.6,
+   "disagree_other": 33.6
+  },
+  "sFourOut2@median": {
+   "what": "Fourier output head",
+   "pooled": 74.51,
+   "dev": 73.39,
+   "dev2": 75.07,
+   "d_vs_sA": [
+    -0.74,
+    -1.47,
+    -0.01
+   ],
+   "d_vs_sDual2": [
+    -1.69,
+    -2.4,
+    -1.01
+   ],
+   "agree_official": 79.07,
+   "agree_other": 77.27,
+   "disagree_official": 53.14,
+   "disagree_other": 34.65
+  },
+  "sNest2@median": {
+   "what": "nested head",
+   "pooled": 74.69,
+   "dev": 73.78,
+   "dev2": 75.15,
+   "d_vs_sA": [
+    -0.56,
+    -1.3,
+    0.19
+   ],
+   "d_vs_sDual2": [
+    -1.51,
+    -2.21,
+    -0.83
+   ],
+   "agree_official": 78.47,
+   "agree_other": 76.52,
+   "disagree_official": 56.84,
+   "disagree_other": 32.63
+  },
+  "sRD2@median": {
+   "what": "ruler-digits read",
+   "pooled": 75.41,
+   "dev": 74.76,
+   "dev2": 75.73,
+   "d_vs_sA": [
+    0.16,
+    -0.57,
+    0.87
+   ],
+   "d_vs_sDual2": [
+    -0.79,
+    -1.5,
+    -0.13
+   ],
+   "agree_official": 78.93,
+   "agree_other": 76.97,
+   "disagree_official": 58.28,
+   "disagree_other": 31.78
+  },
+  "sRD2E@median": {
+   "what": "ruler-digits + E",
+   "pooled": 75.03,
+   "dev": 73.65,
+   "dev2": 75.72,
+   "d_vs_sA": [
+    -0.22,
+    -0.95,
+    0.51
+   ],
+   "d_vs_sDual2": [
+    -1.17,
+    -1.9,
+    -0.48
+   ],
+   "agree_official": 78.92,
+   "agree_other": 77.01,
+   "disagree_official": 56.91,
+   "disagree_other": 33.3
+  },
+  "sSoft2E@median": {
+   "what": "sigma2 + E",
+   "pooled": 75.41,
+   "dev": 74.15,
+   "dev2": 76.04,
+   "d_vs_sA": [
+    0.16,
+    -0.57,
+    0.87
+   ],
+   "d_vs_sDual2": [
+    -0.79,
+    -1.46,
+    -0.13
+   ],
+   "agree_official": 79.6,
+   "agree_other": 77.68,
+   "disagree_official": 55.78,
+   "disagree_other": 34.28
+  },
+  "sSoft2T@median": {
+   "what": "sigma2, tied",
+   "pooled": 74.84,
+   "dev": 73.87,
+   "dev2": 75.33,
+   "d_vs_sA": [
+    -0.41,
+    -1.15,
+    0.31
+   ],
+   "d_vs_sDual2": [
+    -1.36,
+    -2.08,
+    -0.69
+   ],
+   "agree_official": 79.31,
+   "agree_other": 77.41,
+   "disagree_official": 54.82,
+   "disagree_other": 33.33
+  },
+  "sSoft2ep2@median": {
+   "what": "sigma2, 2 epochs",
+   "pooled": 73.45,
+   "dev": 72.71,
+   "dev2": 73.81,
+   "d_vs_sA": [
+    -1.81,
+    -2.58,
+    -1.07
+   ],
+   "d_vs_sDual2": [
+    -2.76,
+    -3.48,
+    -2.06
+   ],
+   "agree_official": 78.13,
+   "agree_other": 76.49,
+   "disagree_official": 51.71,
+   "disagree_other": 34.24
+  },
+  "sR11RPS@median": {
+   "what": "RPS loss",
+   "pooled": 75.07,
+   "dev": 73.65,
+   "dev2": 75.78,
+   "d_vs_sA": [
+    -0.18,
+    -0.93,
+    0.59
+   ],
+   "d_vs_sDual2": [
+    -1.13,
+    -1.82,
+    -0.42
+   ],
+   "agree_official": 78.85,
+   "agree_other": 77.07,
+   "disagree_official": 56.86,
+   "disagree_other": 32.83
+  },
+  "sR12MTP@median": {
+   "what": "multi-token prediction",
+   "pooled": 74.96,
+   "dev": 73.44,
+   "dev2": 75.72,
+   "d_vs_sA": [
+    -0.29,
+    -1.03,
+    0.44
+   ],
+   "d_vs_sDual2": [
+    -1.24,
+    -1.89,
+    -0.61
+   ],
+   "agree_official": 78.79,
+   "agree_other": 76.87,
+   "disagree_official": 56.69,
+   "disagree_other": 33.7
+  },
+  "sAug2@median": {
+   "what": "crop views",
+   "pooled": 75.44,
+   "dev": 74.11,
+   "dev2": 76.1,
+   "d_vs_sA": [
+    0.18,
+    -0.58,
+    0.98
+   ],
+   "d_vs_sDual2": [
+    -0.77,
+    -1.43,
+    -0.09
+   ],
+   "agree_official": 78.88,
+   "agree_other": 76.75,
+   "disagree_official": 58.95,
+   "disagree_other": 31.26
+  },
+  "sPL2@median": {
+   "what": "pseudo labels",
+   "pooled": 75.67,
+   "dev": 74.46,
+   "dev2": 76.28,
+   "d_vs_sA": [
+    0.42,
+    -0.37,
+    1.21
+   ],
+   "d_vs_sDual2": [
+    -0.53,
+    -1.17,
+    0.13
+   ],
+   "agree_official": 79.74,
+   "agree_other": 78.08,
+   "disagree_official": 56.96,
+   "disagree_other": 33.22
+  },
+  "sAnsX2@median": {
+   "what": "answer exposure",
+   "pooled": 74.64,
+   "dev": 72.24,
+   "dev2": 75.84,
+   "d_vs_sA": [
+    -0.61,
+    -1.34,
+    0.13
+   ],
+   "d_vs_sDual2": [
+    -1.56,
+    -2.27,
+    -0.84
+   ],
+   "agree_official": 78.88,
+   "agree_other": 76.98,
+   "disagree_official": 54.51,
+   "disagree_other": 32.58
+  },
+  "sDualDup@median": {
+   "what": "ordering control",
+   "pooled": 74.84,
+   "dev": 73.27,
+   "dev2": 75.62,
+   "d_vs_sA": [
+    -0.41,
+    -1.16,
+    0.34
+   ],
+   "d_vs_sDual2": [
+    -1.36,
+    -2.05,
+    -0.67
+   ],
+   "agree_official": 78.94,
+   "agree_other": 76.96,
+   "disagree_official": 55.56,
+   "disagree_other": 33.01
+  }
+ },
+ "missing": []
+}
