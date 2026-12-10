@@ -6,7 +6,7 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/train.sh <config.yaml>
 
-Trains the LoRA adapter of one configuration (configs/full/*.yaml or configs/screen/*.yaml).
+Trains the LoRA adapter of one configuration (configs/full/*.yaml, configs/screen/*.yaml or configs/toloka/*.yaml).
 
 Environment:
   BASE_MODEL  base checkpoint, a local directory or the Hugging Face id Qwen/Qwen3.5-2B (required)

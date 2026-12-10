@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Table 1 of the paper (the one table): every configuration trained on all data, one run each.
+Columns: box IoU on dev (n = 1,000) and test (n = 2,373) at native size, on test with the 2 MP floor; Cover. = annotated
+edges inside the 90% interval (%, test boxes right in all four rulers, native reads); AUROC of the one-pass signal for
+a wrong box and wrong boxes in the more confident half (%), test with the floor, each model on its own boxes (ruler: W;
+digit strings: place-aware digit entropy). Bold: better than the first row (digit strings, cross-entropy), 95% interval
+of the paired difference (2,000 image resamples, seed 0) excluding zero. Also prints the paired gain of the floor.
+  python paper/scripts/t_main.py   ->  paper/results/t_main.json, paper/tables/t_main.tex (+ printed rows)
+Reads: scripts/infer.sh <config> greedy | median (dev, test) and floor (test). A missing file is listed and its cells print as '?'."""
+import json
+import numpy as np
+
+from _paths import O, RESULTS, TABLES
+from ruler_grounding import reliability as R
+
+NT = 2373
+ROWS = [  # key, configuration, ruler?, dev file, test file, floor test file (None: no floor read in the table)
+    ("A", "Digits, cross-entropy", False, "A_dev.jsonl", "A_test.jsonl", "A~minpix2.0_test.jsonl"),
+    ("Asoft2", r"Digits, Gaussian $\sigma{=}2$", False, "Asoft2_dev.jsonl", "Asoft2_test.jsonl", "Asoft2~minpix2.0_test.jsonl"),
+    ("Bg", "Ruler, cross-entropy, greedy", True, "B_dev.jsonl", "B_test.jsonl", None),
+    ("B", "Ruler, cross-entropy", True, "B_dev@median.jsonl", "B_test@median.jsonl", "B@median~minpix2.0_test.jsonl"),
+    ("Soft2", r"Ruler, Gaussian $\sigma{=}2$", True, "Soft2_dev@median.jsonl", "Soft2_test@median.jsonl", "Soft2@median~minpix2.0_test.jsonl"),
+    ("Ann", r"Ruler, annotator-scaled $\sigma$", True, "Ann_dev@median.jsonl", "Ann_test@median.jsonl", "Ann@median~minpix2.0_test.jsonl"),
+    ("Dual", r"Ruler, $\sigma{=}2$ + digit copy", True, "Dual_dev@median.jsonl", "Dual_test@median.jsonl", "Dual@median~minpix2.0_test.jsonl"),
+]
+missing = []
+
+
+def load(name, need):
+    p = O / name
+    if not p.exists():
+        missing.append(str(p)); return None
+    rows = {r["image_id"]: r for r in map(json.loads, open(p))}
+    if len(rows) < need:
+        missing.append(f"{p} (incomplete: {len(rows)} of {need})"); return None
+    return rows
+
+
+def miou(Rw):
+    return 100 * float(np.mean([float(r["iou"]) for r in Rw.values()]))
+
+
+def own(Rw, ruler):
+    ids = sorted(Rw)
+    sig = R.fill_missing([R.width(Rw[i]) if ruler else R.digit_signal(Rw[i]) for i in ids])
+    y = np.array([float(Rw[i]["iou"]) < .5 for i in ids])
+    return ids, sig, y
+
+
+def main():
+    res = {}; bi = R.boot_idx(NT); f2 = lambda x: f"${x:.2f}$"
+    for key, _, ruler, dv, te, fl in ROWS:
+        D, T = load(dv, 1000), load(te, NT); row = {"dev": miou(D) if D else None, "test": miou(T) if T else None}
+        Fl = load(fl, NT) if fl else None
+        if Fl is not None and T is not None:
+            ids = sorted(T); d = np.array([float(Fl[i]["iou"]) - float(T[i]["iou"]) for i in ids]); bs = d[bi].mean(1)
+            row.update(floor=miou(Fl), gain=100 * d.mean(), gain_lo=100 * np.percentile(bs, 2.5), gain_hi=100 * np.percentile(bs, 97.5))
+            ids, sig, y = own(Fl, ruler); row.update(auroc=R.auroc(sig, y), half=R.confident_half(sig, y))
+        res[key] = row
+    # coverage of the 90% interval: native test reads, boxes right in all four rulers
+    RU = {k: load(te, NT) for k, _, ruler, _, te, fl in ROWS if ruler and fl}
+    if all(v is not None for v in RU.values()):
+        ok = lambda r: R.has_dist(r) and float(r["iou"]) >= .5
+        common = [i for i in sorted(RU["Dual"]) if all(i in v and ok(v[i]) for v in RU.values())]
+        for k, v in RU.items():
+            res[k]["cover90"] = 100 * float(np.mean([R.coverage_levels(v[i])[:, -1].mean() for i in common]))
+        res["cover90_n"] = len(common)
+    # bold rule: paired difference against digit strings with cross-entropy (first row)
+    A = load("A~minpix2.0_test.jsonl", NT)
+    for key, _, ruler, _, _, fl in ROWS:
+        if not (ruler and fl) or A is None or "auroc" not in res[key]:
+            continue
+        Fl = load(fl, NT); ids = sorted(set(Fl) & set(A))
+        W = R.fill_missing([R.width(Fl[i]) for i in ids]); Dg = R.fill_missing([R.digit_signal(A[i]) for i in ids])
+        yr = np.array([float(Fl[i]["iou"]) < .5 for i in ids]); yd = np.array([float(A[i]["iou"]) < .5 for i in ids])
+        bs = np.array([(R.auroc(W[s], yr[s]) - R.auroc(Dg[s], yd[s]), R.confident_half(W[s], yr[s]) - R.confident_half(Dg[s], yd[s])) for s in bi])
+        res[key].update(auroc_vs_A=[res[key]["auroc"] - res["A"]["auroc"], float(np.percentile(bs[:, 0], 2.5)), float(np.percentile(bs[:, 0], 97.5))],
+                        half_vs_A=[res[key]["half"] - res["A"]["half"], float(np.percentile(bs[:, 1], 2.5)), float(np.percentile(bs[:, 1], 97.5))])
+    L = [r"% generated by paper/scripts/t_main.py; do not edit by hand", r"\begin{table}[t]", r"  \centering",
+         r"  \caption{Configurations trained on all data, one run each. Box IoU on dev ($n = 1{,}000$) and test ($n = 2{,}373$) at native size and"
+         r" on test with the $2$\,MP floor. Cover.: annotated edges inside the $90\%$ interval (\%; test boxes right in all four rulers). AUROC of"
+         r" the one-pass confidence signal and wrong boxes in the more confident half (\%): test with the floor. Rulers are read at the median"
+         r" unless marked greedy. Bold (last two columns): better than the first row, $95\%$ interval of the paired difference"
+         r" excluding zero.}",
+         r"  \label{tab:full}", r"  \small", r"  \setlength{\tabcolsep}{4pt}", r"  \begin{tabular}{lrrrrrr}", r"    \toprule",
+         r"    Configuration & Dev & Test & Floor & Cover. & AUROC & Wrong \\", r"    \midrule"]
+    for key, conf, ruler, _, _, fl in ROWS:
+        r = res[key]; cells = [f2(r["dev"]) if r["dev"] is not None else "?", f2(r["test"]) if r["test"] is not None else "?"]
+        if fl:
+            au = f"{r['auroc']:.3f}" if "auroc" in r else "?"; hf = f"{r['half']:.1f}" if "half" in r else "?"
+            if "auroc_vs_A" in r and r["auroc_vs_A"][1] > 0: au = rf"\mathbf{{{au}}}"
+            if "half_vs_A" in r and r["half_vs_A"][2] < 0: hf = rf"\mathbf{{{hf}}}"
+            cells += [f2(r["floor"]) if "floor" in r else "?", f"${r['cover90']:.1f}$" if "cover90" in r else "", f"${au}$", f"${hf}$"]
+        else:
+            cells += ["", "", "", ""]
+        L.append(f"    {conf} & " + " & ".join(cells) + r" \\")
+        print(f"{key:7s} " + "  ".join(f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}" for k, v in r.items() if not isinstance(v, list))
+              + (f"  floor gain [{r['gain_lo']:+.2f}, {r['gain_hi']:+.2f}]" if "gain" in r else ""))
+    L += [r"    \bottomrule", r"  \end{tabular}", r"\end{table}"]
+    (TABLES / "t_main.tex").write_text("\n".join(L) + "\n")
+    (RESULTS / "t_main.json").write_text(json.dumps(res, indent=1))
+    if missing:
+        print("missing prediction files:\n  " + "\n  ".join(dict.fromkeys(missing)))
+
+
+if __name__ == "__main__":
+    main()

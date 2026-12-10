@@ -18,7 +18,12 @@ Reads (ruler = coordinate-token configurations, digits = '# mode: digits' config
               digits: averaged next-token distributions, greedy); needs the one-view output (median / greedy)
   sampled     ruler only: four decodes of the original view with coordinates sampled at temperature 1, fused by the
               coordinate-wise median (control for the four views); needs the median output
-Splits: test, dev, dev2. Defaults: dev test for configs/full, dev dev2 for configs/screen.
+  floor       the 2 MP input floor: ruler: median read; digits: greedy with the token confidence (--digit-conf).
+              These are the reads of the paper's reliability results (scripts/reliability.py)
+  second-box  ruler only: one more decode from the far mode of the floor read (ruler_grounding.second_box);
+              needs the floor output of the same split, decoded on the same GPU model
+Splits: test, dev, dev2, at (second set), toloka_dev, toloka_test (second benchmark). Defaults: dev test for
+configs/full, dev dev2 for configs/screen, toloka_dev toloka_test for configs/toloka.
 
 Environment:
   MODEL        merged model directory; default ${OUT_DIR}/<config name>/merged (scripts/merge.sh)
@@ -31,7 +36,9 @@ Environment:
 Output names (the paper scripts read these):
   full:   <name>_<split>.jsonl (greedy), <name>_<split>@median.jsonl, views/<name>@tta4mix_<split>.jsonl,
           views/<name>@tta4med_<split>.jsonl, <name>_<split>@digitmedian.jsonl, views/<name>@sync4_<split>.jsonl,
-          views/<name>@samp4_<split>.jsonl
+          views/<name>@samp4_<split>.jsonl, <name>@median~minpix2.0_<split>.jsonl (ruler, floor),
+          <name>~minpix2.0_<split>.jsonl (digits, floor), <name>~minpix2.0_<split>_alt.jsonl (second box)
+  toloka: the same names under toloka/ (greedy / median at native size, floor reads, second box)
   screen: <name>_<split>.jsonl (greedy), <name>@median_<split>.jsonl, <name>@median~<view>_<split>.jsonl,
           <name>@tta4mix_<split>.jsonl, <name>@tta4med_<split>.jsonl
 USAGE
@@ -53,7 +60,11 @@ export DISABLE_VERSION_CHECK=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 if grep -q "^# mode: digits" "$cfg"; then fmt=digits; else fmt=tokens; fi
 flags=$(grep "^# eval_flags:" "$cfg" | head -1 | cut -d: -f2- | sed -e "s|\${ADAPTER_DIR}|$ADAPTER_DIR|g" || true)
-case "$cfg" in */screen/*) kind=screen; def_splits="dev dev2";; *) kind=full; def_splits="dev test";; esac
+case "$cfg" in
+  */screen/*) kind=screen; def_splits="dev dev2";;
+  */toloka/*) kind=toloka; def_splits="toloka_dev toloka_test";;
+  *) kind=full; def_splits="dev test";;
+esac
 splits=${*:-$def_splits}
 P=$PRED_DIR/$kind; mkdir -p "$P" "$PRED_DIR/full/views"
 [ -f "$MODEL/config.json" ] || { echo "no merged model in $MODEL (scripts/merge.sh $1)" >&2; exit 1; }
@@ -65,9 +76,13 @@ decode() {  # decode <out> <extra infer args...>; a partial file is resumed, a f
   # shellcheck disable=SC2086
   "$PYTHON" -m ruler_grounding.infer --model "$MODEL" --format $fmt $flags "$@" --out "$out"
 }
+floor_read() {  # path of the 2 MP floor read of a split
+  local sp=$1
+  [ $fmt = digits ] && echo "$P/${name}~minpix2.0_${sp}.jsonl" || echo "$P/${name}@median~minpix2.0_${sp}.jsonl"
+}
 one_view() {  # path of the one-view output of a split (greedy for digits, median for the ruler)
   local sp=$1
-  if [ $kind = full ]; then
+  if [ $kind != screen ]; then
     [ $fmt = digits ] && echo "$P/${name}_${sp}.jsonl" || echo "$P/${name}_${sp}@median.jsonl"
   else
     [ $fmt = digits ] && echo "$P/${name}_${sp}.jsonl" || echo "$P/${name}@median_${sp}.jsonl"
@@ -113,6 +128,16 @@ for sp in $splits; do
       echo "[infer] sampled control $name $sp"
       "$PYTHON" -m ruler_grounding.sampled --model "$MODEL" --split "$sp" --pred "$orig" \
         --out "$PRED_DIR/full/views/${name}@samp4_${sp}.jsonl" ;;
+    floor)
+      if [ $fmt = tokens ]; then decode "$(floor_read "$sp")" --split "$sp" --decode median --floor 2.0
+      else decode "$(floor_read "$sp")" --split "$sp" --digit-conf --floor 2.0; fi ;;
+    second-box)
+      need_ruler
+      base=$(floor_read "$sp")
+      [ -f "$base" ] || decode "$base" --split "$sp" --decode median --floor 2.0
+      echo "[infer] second box $name $sp"
+      "$PYTHON" -m ruler_grounding.second_box decode --model "$MODEL" --base "$base" --split "$sp" --floor 2.0 \
+        --out "$P/${name}~minpix2.0_${sp}_alt.jsonl" ;;
     *) echo "unknown read: $read" >&2; usage; exit 1 ;;
   esac
 done

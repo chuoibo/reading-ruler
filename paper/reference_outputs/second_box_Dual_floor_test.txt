@@ -1,0 +1,6 @@
+n = 2373; mean IoU of the written box 78.91; images with a far mode 653 (27.5%)
+right box written 84.0%; written box or first alternative right 87.7% (+3.7 [+2.9, +4.4])
+boxes that the width rejects (W > 40): 794 (33.5%); right box written 69.0%, or first alternative 80.0%
+wrong boxes 380: the first alternative is right for 87 (22.9%); by error type: too_large 45 of 229, too_small 39 of 96, partial 3 of 40, elsewhere 0 of 15
+control, a box of twice the size on every image: written or double-size box right 85.2% (+1.2)
+oracle, the better of the written box and the first alternative: mean IoU 78.91 -> 81.94 (+3.03 [+2.5, +3.5] points)

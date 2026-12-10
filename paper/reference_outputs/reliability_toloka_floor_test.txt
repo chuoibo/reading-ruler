@@ -1,0 +1,16 @@
+n = 1705; ruler: mean IoU 77.17, wrong 14.1%; digits: mean IoU 78.16, wrong 13.4%
+AUROC for a wrong box: ruler W 0.856 [0.829, 0.881] | digit signal 0.797 [0.765, 0.828] | difference +0.059 [+0.026, +0.094]
+  coverage 90%: wrong among the kept, ruler 9.0% | digits 9.4% | ruler - digits -0.4 [-1.7, +1.1] points
+  coverage 80%: wrong among the kept, ruler 6.2% | digits 7.3% | ruler - digits -1.1 [-2.5, +0.1] points
+  coverage 70%: wrong among the kept, ruler 4.4% | digits 6.4% | ruler - digits -2.0 [-3.4, -0.7] points
+  coverage 50%: wrong among the kept, ruler 2.9% | digits 3.8% | ruler - digits -0.8 [-2.2, +0.6] points
+AUROC by error type (that type against the right boxes), ruler / digits:
+  too_large  n   38 /   32: 0.832 / 0.775
+  too_small  n   35 /   42: 0.778 / 0.792
+  partial    n   42 /   36: 0.860 / 0.795
+  elsewhere  n  126 /  119: 0.883 / 0.805
+thresholds fixed on dev by SGR (confidence 0.9), applied once:
+  target  5.0% wrong | ruler: keeps 42.5% with 2.2% wrong | digits: no threshold
+  target  8.0% wrong | ruler: keeps 79.5% with 6.1% wrong | digits: keeps 64.1% with 5.5% wrong
+  target 10.0% wrong | ruler: keeps 86.2% with 7.8% wrong | digits: keeps 84.7% with 8.0% wrong
+ruler calibration on 1464 right boxes: 90% interval covers 95.5% of the annotated edges; calibration error 16.2 points; median W 17.8 ticks

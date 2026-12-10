@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib, os, re, sys
 from pathlib import Path
 
-from .paths import REPO, vizwiz_dir
+from .paths import REPO, data_dir, vizwiz_dir
 
 os.environ.setdefault("DISABLE_VERSION_CHECK", "1")
 _LF_SRC = REPO / "third_party" / "LlamaFactory" / "src"
@@ -34,7 +34,21 @@ INSTRUCTION_SHA12 = "c1bebe7fa62e"
 DIGIT_CUE = "\n- Write every coordinate as a plain integer."
 
 
-def load_instruction() -> str:
+# Second benchmark (Toloka VQA, WSDM Cup 2023): one box per question and no answer text, so the response holds the box
+# only. Training records (ruler_grounding.data.toloka) and evaluation use this instruction.
+TOLOKA_INSTRUCTION = (
+    "<image>\nYou are a visual grounding assistant. Given an image and a visual question, identify the image region that "
+    "answers the question.\n\nResponse format:\n{\"bbox_1000\": [x1, y1, x2, y2]}\n\nCoordinate rules:\n"
+    "- Coordinates are normalized integers from 0 to 1000. Origin is top-left. bbox is [x1,y1,x2,y2].\n"
+    "- The bbox must tightly enclose the region."
+)
+
+
+def load_instruction(split: str = "test") -> str:
+    """Instruction of the evaluation split: the VizWiz instruction (test, dev, dev2 and the second set `at`), or the
+    box-only instruction of the second benchmark (toloka_dev, toloka_test)."""
+    if split.startswith("toloka"):
+        return TOLOKA_INSTRUCTION
     assert hashlib.sha256(INSTRUCTION.encode()).hexdigest()[:12] == INSTRUCTION_SHA12
     return INSTRUCTION
 
@@ -49,7 +63,11 @@ def load_image(path):
         return ImageOps.exif_transpose(im).convert("RGB")
 
 
-def image_path(iid: str) -> Path:
+def image_path(iid: str, rel: str | None = None) -> Path:
+    """VizWiz images by id (train, val and test folders); other images by their path relative to $DATA_DIR (the
+    `image` field of an evaluation reference, e.g. toloka/images/<id>)."""
+    if rel:
+        return data_dir() / rel
     split = "val" if "_val_" in iid else ("test" if "_test_" in iid else "train")
     return vizwiz_dir() / split / iid
 

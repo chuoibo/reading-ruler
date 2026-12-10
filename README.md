@@ -1,50 +1,66 @@
-# Reading the Ruler: Distribution Reads of Coordinate Tokens for Answer Grounding with a Small VLM
+# Reading the Ruler: Distribution Reads of Coordinate Tokens for Answer Grounding with a Small Vision-Language Model
 
 This repository holds the code for the paper. A small vision-language model (Qwen3.5-2B with LoRA) answers a visual
 question about a VizWiz image and writes a box around the image region that supports the answer. Box coordinates are
 written either as digit strings or as one of 1,001 coordinate tokens `<coord_0>` ... `<coord_1000>` (the "ruler").
-With the ruler, each coordinate step gives a full distribution over the values 0 to 1000. The paper compares training
-targets for the two vocabularies (cross-entropy, a discretised Gaussian, an annotator-scaled Gaussian, a digit copy of
-every record). It then compares reads of the same weights: the greedy value, the median, the expectation, a median
-over the digit tree, and fusions over four test-time views (mixture of the distributions, median of the boxes,
-lockstep decoding, and a sampled control).
+With the ruler, each coordinate step gives a full distribution over the values 0 to 1000, and the paper reads that
+distribution through its quantiles, in the same pass that writes the box:
+
+- the **median** Q(0.5) of every coordinate is the point read (it is fed back before the next coordinate);
+- the **90% interval** [Q(0.05), Q(0.95)] of every coordinate, and its width averaged over the four coordinates,
+  **W**, which predicts a wrong box (IoU < 0.5); a threshold on W fixed on dev with selection with guaranteed risk
+  (SGR) decides which boxes to keep;
+- the **far mode**: when a coordinate keeps at least 8% of its probability more than 50 ticks from the written value,
+  one more decode from that mode gives a **second box**.
+
+Digit strings are the baseline: their one-pass confidence is the place-aware entropy of the digit tokens, and the
+enumerated digit tree gives them a distribution at 2.7 times the decoding cost. A 2 MP input floor (smaller images are
+enlarged before decoding) applies to both formats. The claims are checked on a second set (VizWiz images of
+VQA-AnswerTherapy outside the benchmark) and on a second benchmark (Toloka VQA, COCO photographs).
 
 The pipeline has five steps: data preparation, training, inference with a read, evaluation, and reproduction of the
-paper's tables, figures and statistics.
+paper's table and statistics. Code of an earlier version of the paper (four test-time views, lockstep decoding, the
+screen figure) is kept and listed under "Earlier analyses".
 
 ## Repository layout
 
 ```
 configs/            training configurations
   full/             the six Table 1 configurations (all training data): A, Asoft2, B, Soft2, Ann, Dual
-  screen/           the 31 screen configurations of Fig. 1b and Fig. 2 (25% of the records), incl. seed replicates
+  toloka/           the two configurations of the second benchmark: tDual (best ruler), tA (digit strings)
+  screen/           the 31 screen configurations (25% of the records), incl. the seed replicates of the run variation
   coord_tokens_desc.yaml   the 1,001 coordinate tokens and the text used to initialise their rows
   merge_template.yaml      merge settings (scripts/merge.sh writes the same keys)
 ruler_grounding/    Python package
   common.py         prompt, image loading, response parsing, Hugging Face decoding path
-  reads.py          reads at decoding time (greedy, median, windowed), recorder of the distributions, test-time views
-  infer.py          decode a split with one read
-  digit_tree.py     digit-tree median read for digit-string models
+  reads.py          reads at decoding time (greedy, median, windowed, forced coordinates), recorder of the
+                    distributions, digit-token confidence recorder, input floor and test-time views
+  infer.py          decode a split with one read (--floor 2.0, --digit-conf)
+  reliability.py    quantile reads (90% interval, W), digit-token signal, AUROC, selective prediction, SGR threshold,
+                    interval calibration, error types
+  second_box.py     the second box: far-mode candidates, the extra decode, and its scoring
+  digit_tree.py     digit-tree read for digit-string models (median, and the distribution whose width is compared)
   lockstep.py       four views decoded on one shared prefix
   sampled.py        four sampled decodes of the original view (control)
   fuse_views.py     offline fusion of four view outputs (mixture, median of boxes)
   metrics.py        box IoU, size bins, error categories, annotator agreement, mask IoU
   data/             data preparation (derived images, training sets, annotator sidecars, evaluation references,
-                    screen views, pseudo labels)
+                    screen views, pseudo labels, second set: answertherapy.py, second benchmark: toloka.py)
 scripts/            command-line entry points
   prepare_data.sh   build everything under $DATA_DIR
   train.sh          train one configuration
   merge.sh          merge an adapter into the base model
   infer.sh          decode one model with one read
   evaluate.py       score prediction files (box IoU, paired bootstrap, mask IoU, offline reads)
+  reliability.py    score W against the digit signal (AUROC, wrong boxes kept, SGR thresholds, calibration)
   reproduce_paper.sh   stages: train, merge, infer, probes, analysis
 paper/
-  scripts/          Table 1, statistics and figures from saved predictions
+  scripts/          Table 1 (t_main.py), statistics and figures from saved predictions
   probes/           the two decoding probes of the analysis section
   reference_outputs/   the JSON and LaTeX that the scripts produced for the paper
-splits/             image ids of dev and dev2, record indices of the screen set, crop windows, upright images,
-                    probe image lists
-tests/              CPU tests (loss code, reads, fusion, scoring)
+splits/             image ids of dev and dev2, the second set (at_ids.txt), the Toloka training and dev questions,
+                    record indices of the screen set, crop windows, upright images, probe image lists
+tests/              CPU tests (loss code, reads, reliability scores, second box, input floor, fusion, scoring)
 third_party/LlamaFactory/   modified LlamaFactory (Apache-2.0), see its NOTICE.md
 ```
 
@@ -171,10 +187,39 @@ python -m ruler_grounding.data.pl_data --teacher $DATA_DIR/pl/sDual2_teacher.jso
     --teacher-forced $DATA_DIR/pl/sDual2_teacher_forced.jsonl
 ```
 
+### 4. Second set and second benchmark
+
+Nothing is trained or chosen on the second set; the second benchmark has its own training questions.
+
+*Second set* (1,499 VizWiz images of VQA-AnswerTherapy that are in no split of the grounding benchmark; the reference
+is the region of the majority answer). Download the VizWiz part of VQA-AnswerTherapy (Chen et al., ICCV 2023,
+distributed on vizwiz.org) as `$DATA_DIR/answertherapy/VizWiz_train.json` and
+`VizWiz_val.json`, and the VizWiz-VQA annotations as `$DATA_DIR/vizwiz/vqa_train.json` and `vqa_val.json` (the images
+are in the VizWiz `train/` and `val/` folders). Then
+
+```bash
+python -m ruler_grounding.data.answertherapy          # -> $DATA_DIR/eval/at.json (checked against splits/at_ids.txt)
+```
+
+*Second benchmark* (Toloka VQA, WSDM Cup 2023: COCO photographs, one box per question, no answer text). Download
+`train.csv` and `test_public.csv` of the Toloka VQA benchmark (Ustalov et al., arXiv:2309.16511; the WSDM Cup 2023
+files, CC BY 4.0) into `$DATA_DIR/toloka/`. The script fetches only the photographs it needs (7,000 training rows and the 1,705 public test
+rows) from the URLs in the CSV files when given `--download`:
+
+```bash
+python -m ruler_grounding.data.toloka --download
+# -> $DATA_DIR/lf/toloka_digits.json (6,000 records), toloka_dual.json (12,000), registered in dataset_info.json
+# -> $DATA_DIR/eval/toloka_dev.json (1,000), toloka_test.json (1,705); questions checked against splits/toloka_*_ids.txt
+```
+
+The training questions are the first 6,000 valid rows of `train.csv` shuffled with `random.Random(0)`, the dev
+questions the next 1,000; the response format holds the box only.
+
 ## Pretrained models
 
 The released model is the LoRA adapter of configuration Dual (ruler, Gaussian target with sigma 2 ticks, and a digit
-copy of every record). Test box IoU: 77.61 with the median read on one view, 78.14 with the four-view mixture.
+copy of every record). Test box IoU: 77.61 with the median read, 78.91 with the median read and the 2 MP floor; at
+the floor, its W reaches an AUROC of 0.741 for a wrong box (digit strings: 0.676).
 
 - download: MODEL_DOWNLOAD_LINK_TBD (ZIP of the adapter directory as written by training, with
   `adapter_config.json` and `adapter_model.safetensors`)
@@ -190,8 +235,8 @@ export BASE_MODEL=Qwen/Qwen3.5-2B
 scripts/merge.sh configs/full/Dual.yaml outputs/models/Dual/lora outputs/models/Dual/merged
 
 scripts/infer.sh configs/full/Dual.yaml median test    # -> outputs/preds/full/Dual_test@median.jsonl (77.61)
-scripts/infer.sh configs/full/Dual.yaml views test     # -> outputs/preds/full/views/Dual@tta4mix_test.jsonl (78.14)
-python scripts/evaluate.py outputs/preds/full/views/Dual@tta4mix_test.jsonl --ref outputs/preds/full/Dual_test@median.jsonl
+scripts/infer.sh configs/full/Dual.yaml floor dev test # -> outputs/preds/full/Dual@median~minpix2.0_test.jsonl (78.91)
+python scripts/evaluate.py outputs/preds/full/Dual@median~minpix2.0_test.jsonl --ref outputs/preds/full/Dual_test@median.jsonl
 ```
 
 To merge by hand, fill in `configs/merge_template.yaml` and run it from the repository root (see the comment at its
@@ -215,24 +260,31 @@ by `scripts/train.sh`).
 | Ruler, Gaussian sigma=2 | `scripts/train.sh configs/full/Soft2.yaml` |
 | Ruler, annotator-scaled sigma | `scripts/train.sh configs/full/Ann.yaml` |
 | Ruler, sigma=2 + digit copy (released) | `scripts/train.sh configs/full/Dual.yaml` |
+| Second benchmark: best ruler / digit strings | `scripts/train.sh configs/toloka/tDual.yaml`, `configs/toloka/tA.yaml` (750 steps each) |
 
-Each file in `configs/screen/` starts with a comment that names its row in Fig. 1b or Fig. 2;
+Each file in `configs/screen/` starts with a comment that names its row in the figures of the earlier version;
 `scripts/train.sh configs/screen/<name>.yaml` trains it. Then merge every adapter that you want to decode, for example
 `scripts/merge.sh configs/full/Dual.yaml`.
 
 ## Inference
 
 `scripts/infer.sh <config> <read> [split ...]` decodes the merged model `$OUT_DIR/<name>/merged` (or `$MODEL`) on
-test, dev or dev2 (defaults: dev and test for `configs/full`, dev and dev2 for `configs/screen`). Decoding uses the
+test, dev, dev2, at (second set), toloka_dev or toloka_test (defaults: dev and test for `configs/full`, dev and dev2
+for `configs/screen`, toloka_dev and toloka_test for `configs/toloka`). Decoding uses the
 Hugging Face `generate` path with greedy search and at most 384 new tokens; the prompt is built as in training. Every
 row records the reference box, the predicted box and its IoU, and for ruler models the distribution of each box
-coordinate (mode, median, mean, and the values with probability above 1e-4 among the top 256, renormalised).
+coordinate (mode, median, mean, and the values with probability above 1e-4 among the top 256, renormalised). With
+`--digit-conf`, a digit row also records the log-probability of each token of the box and the ten-digit distribution
+at every digit position (field `conf`); the boxes do not change.
 
 | Read | Command | Output (under `$PRED_DIR/full`) |
 |---|---|---|
 | greedy | `scripts/infer.sh configs/full/B.yaml greedy test` | `B_test.jsonl` |
 | median (ruler) | `scripts/infer.sh configs/full/B.yaml median test` | `B_test@median.jsonl` |
 | expectation (ruler) | `python scripts/evaluate.py $PRED_DIR/full/B_test@median.jsonl --read expectation` | offline, from the recorded distributions |
+| 2 MP floor, ruler (median) | `scripts/infer.sh configs/full/Dual.yaml floor dev test` | `Dual@median~minpix2.0_test.jsonl` |
+| 2 MP floor, digits (greedy + `conf`) | `scripts/infer.sh configs/full/A.yaml floor dev test` | `A~minpix2.0_test.jsonl` |
+| second box (ruler) | `scripts/infer.sh configs/full/Dual.yaml second-box test` | `Dual~minpix2.0_test_alt.jsonl` |
 | digit-tree median (digits) | `scripts/infer.sh configs/full/A.yaml digit-tree test` | `A_test@digitmedian.jsonl` |
 | four-view mixture and median of boxes | `scripts/infer.sh configs/full/Dual.yaml views test` | `views/Dual@tta4mix_test.jsonl`, `views/Dual@tta4med_test.jsonl` |
 | lockstep | `scripts/infer.sh configs/full/Dual.yaml lockstep test` | `views/Dual@sync4_test.jsonl` |
@@ -240,6 +292,12 @@ coordinate (mode, median, mean, and the values with probability above 1e-4 among
 
 - median: each coordinate is read at the smallest value whose cumulative probability reaches 1/2, and that value is
   fed back before the next coordinate.
+- floor: an image below 2 MP is enlarged (bicubic, aspect kept) to 2 MP before decoding; larger images are unchanged
+  (`--floor 2.0`, or `--view minpix:2.0`).
+- second box: for the coordinate with the most probability more than 50 ticks from the written value (at least 8%),
+  the model decodes once more with the earlier coordinates kept, this coordinate set to the median of its densest
+  51-tick far window, and the later ones read at the median (`ruler_grounding.second_box decode`; its `--check`
+  re-decodes 20 base boxes, which must not differ on the GPU model that wrote the base read).
 - expectation: the mean of each recorded distribution (`--read trunc20`: the mean within 20 ticks of the median).
 - digit-tree median: the digit strings of each coordinate are enumerated (prefixes with probability at least 0.002),
   the value distribution is renormalised over the enumerated values and read at its median.
@@ -269,40 +327,82 @@ python scripts/evaluate.py $PRED_DIR/full/Dual_test@median.jsonl --mask-iou     
 - size bins: share of the image covered by the reference box, below 5% small, 5% to 20% medium, above 20% large.
 - intervals: paired bootstrap over images, 2,000 resamples, seed 0.
 
+Reliability of the boxes, each model scored on its own boxes (`scripts/reliability.py --help`):
+
+```bash
+F=$PRED_DIR/full
+python scripts/reliability.py $F/Dual@median~minpix2.0_test.jsonl $F/A~minpix2.0_test.jsonl \
+    --dev $F/Dual@median~minpix2.0_dev.jsonl $F/A~minpix2.0_dev.jsonl --targets 8 10
+python -m ruler_grounding.second_box score --base $F/Dual@median~minpix2.0_test.jsonl --alt $F/Dual~minpix2.0_test_alt.jsonl
+```
+
+- W: mean width, in ticks, of the four 90% intervals [Q(0.05), Q(0.95)] of the recorded coordinate distributions.
+- digit signal: place-aware entropy of the digit tokens, the sum over the four numbers and their digit positions of
+  the entropy of the ten-digit distribution times the place value (100, 10, 1).
+- AUROC: the signal separating wrong boxes (IoU < 0.5) from right ones; a box without a signal counts as the least
+  confident.
+- selective prediction: boxes kept from the most to the least confident; the share of wrong boxes among the kept.
+  The more confident half is the last column of Table 1.
+- SGR threshold: for a target share of wrong boxes, the threshold is fixed on dev by selection with guaranteed risk
+  (Geifman and El-Yaniv, 2017; binary search with Clopper-Pearson bounds, confidence 0.9) and applied once to test.
+  "no threshold" means that no kept share of dev passes the bound.
+- calibration: on right boxes, the share of annotated edges inside the central 90% interval, and the mean absolute
+  gap between nominal and empirical coverage over the central 10% to 90% intervals (0.5-tick tolerance).
+- error types: a wrong box is too large if it contains at least 90% of the reference, too small if at least 90% of
+  it lies inside the reference, partial if it overlaps otherwise, elsewhere without overlap.
+
 ## Reproducing the paper
 
 ```bash
-scripts/reproduce_paper.sh train merge infer probes analysis      # or one stage at a time
+scripts/reproduce_paper.sh train merge infer floor second analysis      # or one stage at a time
 ```
 
-The `analysis` stage runs on the CPU from the saved predictions and writes to `paper/results/`, `paper/tables/` and
-`paper/figures/`. Compare the results with `paper/reference_outputs/`. Each script lists the prediction files that are
-missing instead of guessing.
+The `analysis` stage runs on the CPU from the saved predictions and writes to `paper/results/` and `paper/tables/`.
+Compare the results with `paper/reference_outputs/`, which holds the outputs of these scripts on the paper's
+predictions. Each script lists the prediction files that are missing instead of guessing.
 
-| Paper item | Script | Output |
+| Paper item | Command | Reference output |
 |---|---|---|
-| Table 1 | `paper/scripts/t1_full.py` | `results/t1_full.json`, `tables/t1_full.tex` |
+| Table 1 (accuracy, floor, coverage of the 90% interval, AUROC, wrong boxes in the confident half) | `paper/scripts/t_main.py` | `t_main.tex`, `t_main.json` |
+| W against the digit signal, selective prediction, SGR thresholds, error types (Sect. 5) | `scripts/reliability.py` (Dual vs A at the floor) | `reliability_Dual_vs_A_floor_test.txt` |
+| Width of the enumerated digit tree against W (native size) | `scripts/reliability.py Dual_test@median.jsonl A_test@digitmedian.jsonl --digit-tree` | (0.742 against 0.735) |
+| Interval calibration of each ruler | `scripts/reliability.py <ruler test read> ... --common <the other three rulers>` | Table 1, Cover. column |
+| Second box (Sect. 6) | `python -m ruler_grounding.second_box score` | `second_box_Dual_floor_test.txt` |
+| Second benchmark: W against the digit signal, thresholds, second box | `scripts/reliability.py`, `second_box score` on the toloka reads | `reliability_toloka_floor_test.txt`, `second_box_toloka_floor_test.txt` |
+| Accuracy differences and widened intervals | `scripts/evaluate.py --ref`, `paper/scripts/r6_checks.py` | `r6_checks.json` |
+| Median against greedy and expectation | `scripts/evaluate.py --read expectation`, `paper/scripts/r1_checks.py` | `r1_checks.json` |
+| Run standard deviation (screen seeds) | `paper/scripts/d122_noise.py` | `d122_noise.json` |
+
+Every test comparison was fixed on dev and scored once. The decoded predictions of the paper are not part of this
+repository.
+
+### Earlier analyses
+
+The scripts of the earlier version of the paper stay runnable: the four test-time views (`views`), lockstep decoding
+(`lockstep`), the sampled control (`sampled`), the screen figure and the decoding probes.
+
+| Item | Script | Output |
+|---|---|---|
+| Table 1 of the earlier version (with the fused views) | `paper/scripts/t1_full.py` | `results/t1_full.json`, `tables/t1_full.tex` |
 | Effects quoted in the text (Gaussian per vocabulary, views) | `paper/scripts/test_effects.py` | `results/test_effects.json` |
-| Fig. 1 (reading the ruler) | `paper/scripts/gen_figs.py reading` | `figures/fig_reading.pdf` |
-| Fig. 2 (screen) | `paper/scripts/t2_screen.py`, `review_numbers.py`, then `gen_figs.py screen` | `figures/fig_screen.pdf` |
-| Run SD (sB and sSoft2 at seeds 42, 43, 44 and the two digit-copy runs; pooled, df 5) | `paper/scripts/d122_noise.py` | `results/d122_noise.json` |
-| Widened intervals (bootstrap SE combined with twice the run variance, Welch-Satterthwaite df) and Holm over the main family | `paper/scripts/r6_checks.py` | `results/r6_checks.json` |
+| Figure: reading the ruler | `paper/scripts/gen_figs.py reading` | `figures/fig_reading.pdf` |
+| Figure: screen | `paper/scripts/t2_screen.py`, `review_numbers.py`, then `gen_figs.py screen` | `figures/fig_screen.pdf` |
+| Widened intervals and Holm over the main family | `paper/scripts/r6_checks.py` | `results/r6_checks.json` |
 | Median vs mode, split coordinates, truncated expectation, mask IoU | `paper/scripts/r1_checks.py`, `r2_checks.py` | `results/r1_checks.json`, `r2_checks.json` |
 | Lockstep, sampled control, digit-tree coverage | `paper/scripts/r4_checks.py` | `results/r4_checks.json` |
-| Analysis section (agreement groups, error categories, probes) | `paper/scripts/paper_numbers.py` | `results/numbers.json` |
+| Agreement groups, error categories, probes | `paper/scripts/paper_numbers.py` | `results/numbers.json` |
 
 Run `d122_noise.py` before `r6_checks.py`, and `t2_screen.py`, `review_numbers.py` and `r6_checks.py` before
-`gen_figs.py`; `reproduce_paper.sh analysis` uses this order. The two probes of the analysis section (forced reference
-prefix, forced crowd answer) run on the merged sDual2 model: `paper/probes/force_prefix_probe.py` and
-`paper/probes/force_answer_probe.py` (see `scripts/reproduce_paper.sh probes`). One number of the analysis section
-(generalisation gap on 600 seen training images) needs predictions that this release does not build;
-`paper_numbers.py` skips it.
+`gen_figs.py`; `reproduce_paper.sh analysis` uses this order. The two probes (forced reference prefix, forced crowd
+answer) run on the merged sDual2 model: `paper/probes/force_prefix_probe.py` and `paper/probes/force_answer_probe.py`
+(see `scripts/reproduce_paper.sh probes`).
 
 ## Hardware
 
 Each configuration was trained and decoded on one GPU: the Table 1 configurations on an RTX 4070 Ti SUPER (16 GB),
 the Gaussian ruler on all data (Soft2) on an RTX 4060 Ti (16 GB), and the screen configurations and the views of the
-digit model with the Gaussian (Asoft2) on an RTX 3090 (24 GB). Greedy decodes of the same weights can differ slightly
+digit model with the Gaussian (Asoft2) on an RTX 3090 (24 GB). Both sides of a test comparison were decoded on the
+same GPU model (test: RTX 4070 Ti SUPER; 1.87 s per test image for digit strings, 1.56 s for the ruler). Greedy decodes of the same weights can differ slightly
 between GPU models (Asoft2 on one view: 77.40 on the RTX 4070 Ti SUPER, 77.49 on the RTX 3090), so every fused row is
 compared with a one-view read decoded on the same GPU model.
 
@@ -310,7 +410,7 @@ compared with a one-view read decoded on the same GPU model.
 
 ```bibtex
 @inproceedings{ruler2027,
-  title     = {Reading the Ruler: Distribution Reads of Coordinate Tokens for Answer Grounding with a Small VLM},
+  title     = {Reading the Ruler: Distribution Reads of Coordinate Tokens for Answer Grounding with a Small Vision-Language Model},
   author    = {Anonymous},
   booktitle = {IEA/AIE 2027},
   year      = {2027}

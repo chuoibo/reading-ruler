@@ -16,6 +16,9 @@ training records file (9,402 records). Steps:
 With --screen-extras also
   6. random-crop view of the screen set (sAug2)               -> $DATA_DIR/lf/screen_dualaug.json
 The pseudo-label set of sPL2 needs a trained teacher; see README (Screen configurations).
+The second set and the second benchmark have their own builders (README, Second set and second benchmark):
+  python -m ruler_grounding.data.answertherapy      -> $DATA_DIR/eval/at.json
+  python -m ruler_grounding.data.toloka [--download] -> $DATA_DIR/lf/toloka_*.json, $DATA_DIR/eval/toloka_{dev,test}.json
 
 Environment: DATA_DIR (default ./data), PYTHON (default python).
 USAGE

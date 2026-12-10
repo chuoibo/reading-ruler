@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce Table 1, Fig. 1, Fig. 2 and the statistics of the paper, stage by stage.
+# Reproduce Table 1 and the statistics of the paper (and the earlier figures), stage by stage.
 set -euo pipefail
 
 usage() {
@@ -10,8 +10,14 @@ Stages (run in this order; each skips work that is already finished):
   train     train the 6 Table 1 configurations (configs/full) and the 31 screen configurations (configs/screen)
   merge     merge every adapter into the base model (CPU)
   infer     decode every read the paper scripts need (GPU), see the list below
-  probes    the two analysis probes of Sect. 6 on the merged sDual2 model (GPU)
-  analysis  paper scripts (CPU): paper/results/*.json, paper/tables/t1_full.tex, paper/figures/fig_{reading,screen}.pdf
+  floor     the 2 MP floor reads of the six Table 1 configurations (dev, test) and the second box of the best ruler
+            (test) (GPU)
+  second    second set (VQA-AnswerTherapy, floor reads of Dual and A) and second benchmark (Toloka VQA: train tDual
+            and tA, merge, native and floor reads, second box) (GPU); needs $DATA_DIR/eval/at.json and the Toloka
+            data (README, Second set and second benchmark)
+  probes    the two analysis probes on the merged sDual2 model (GPU)
+  analysis  paper scripts (CPU): paper/tables/t_main.tex (Table 1), paper/results/*.json and *.txt (the numbers of
+            Sect. 5 and 6), and the earlier tables and figures
   all       every stage
 
 Reads decoded by 'infer':
@@ -60,6 +66,21 @@ stage_infer() {
   for n in sB sSoft1 sSoft2 sSoft3 sSoft5; do $I "configs/screen/$n.yaml" greedy dev; done
   $I configs/screen/sDual2.yaml views dev dev2
 }
+stage_floor() {
+  local n
+  for n in "${FULL[@]}"; do scripts/infer.sh "configs/full/$n.yaml" floor dev test; done
+  scripts/infer.sh configs/full/Dual.yaml second-box test
+}
+stage_second() {
+  scripts/infer.sh configs/full/Dual.yaml floor at;  scripts/infer.sh configs/full/A.yaml floor at
+  local n
+  for n in tDual tA; do scripts/train.sh "configs/toloka/$n.yaml"; scripts/merge.sh "configs/toloka/$n.yaml"; done
+  scripts/infer.sh configs/toloka/tDual.yaml median toloka_test
+  scripts/infer.sh configs/toloka/tA.yaml greedy toloka_test
+  scripts/infer.sh configs/toloka/tDual.yaml floor toloka_dev toloka_test
+  scripts/infer.sh configs/toloka/tA.yaml floor toloka_dev toloka_test
+  scripts/infer.sh configs/toloka/tDual.yaml second-box toloka_test
+}
 stage_probes() {
   local M=${OUT_DIR}/sDual2/merged S=$PRED_DIR/screen P="$PYTHON paper/probes"
   $P/force_prefix_probe.py --model "$M" --ids splits/probes/force_probe_ids.json --out "$S/sDual2_force_probe.jsonl" --ms 0,1,2,3
@@ -68,7 +89,20 @@ stage_probes() {
   $P/force_answer_probe.py --model "$M" --ids splits/probes/alt_probe_ids.json --out "$S/alt_probe_sDual2.jsonl"
 }
 stage_analysis() {
-  local s
+  local s F=$PRED_DIR/full T=$PRED_DIR/toloka R=paper/results
+  echo "[analysis] t_main (Table 1)"; "$PYTHON" paper/scripts/t_main.py
+  if [ -f "$F/Dual@median~minpix2.0_test.jsonl" ] && [ -f "$F/A~minpix2.0_test.jsonl" ]; then
+    "$PYTHON" scripts/reliability.py "$F/Dual@median~minpix2.0_test.jsonl" "$F/A~minpix2.0_test.jsonl" \
+      --dev "$F/Dual@median~minpix2.0_dev.jsonl" "$F/A~minpix2.0_dev.jsonl" --targets 5 8 10 > $R/reliability_Dual_vs_A_floor_test.txt
+    "$PYTHON" -m ruler_grounding.second_box score --base "$F/Dual@median~minpix2.0_test.jsonl" \
+      --alt "$F/Dual~minpix2.0_test_alt.jsonl" > $R/second_box_Dual_floor_test.txt || true
+  fi
+  if [ -f "$T/tDual@median~minpix2.0_toloka_test.jsonl" ] && [ -f "$T/tA~minpix2.0_toloka_test.jsonl" ]; then
+    "$PYTHON" scripts/reliability.py "$T/tDual@median~minpix2.0_toloka_test.jsonl" "$T/tA~minpix2.0_toloka_test.jsonl" \
+      --dev "$T/tDual@median~minpix2.0_toloka_dev.jsonl" "$T/tA~minpix2.0_toloka_dev.jsonl" --targets 5 8 10 > $R/reliability_toloka_floor_test.txt
+    "$PYTHON" -m ruler_grounding.second_box score --base "$T/tDual@median~minpix2.0_toloka_test.jsonl" \
+      --alt "$T/tDual~minpix2.0_toloka_test_alt.jsonl" > $R/second_box_toloka_floor_test.txt || true
+  fi
   for s in t1_full test_effects d122_noise t2_screen paper_numbers review_numbers r1_checks r2_checks r4_checks r6_checks; do
     echo "[analysis] $s"; "$PYTHON" "paper/scripts/$s.py"
   done
@@ -78,8 +112,8 @@ stage_analysis() {
 
 for st in "$@"; do
   case $st in
-    all) stage_train; stage_merge; stage_infer; stage_probes; stage_analysis ;;
-    train|merge|infer|probes|analysis) "stage_$st" ;;
+    all) stage_train; stage_merge; stage_infer; stage_floor; stage_second; stage_probes; stage_analysis ;;
+    train|merge|infer|floor|second|probes|analysis) "stage_$st" ;;
     *) echo "unknown stage: $st" >&2; usage; exit 1 ;;
   esac
 done

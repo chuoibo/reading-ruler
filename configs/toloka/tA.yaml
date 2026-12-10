@@ -1,0 +1,43 @@
+# Second benchmark (Toloka VQA, WSDM Cup 2023), digit strings with cross-entropy on the 6,000 training questions
+# (ruler_grounding.data.toloka), 4 epochs = 750 optimiser steps. Read: greedy, with --digit-conf for the confidence.
+# mode: digits
+model_name_or_path: ${BASE_MODEL}
+image_max_pixels: 6553600
+video_max_pixels: 16384
+trust_remote_code: true
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 32
+lora_target: all
+lora_dropout: 0.05
+dataset_dir: ${DATA_DIR}/lf
+media_dir: ${DATA_DIR}
+template: qwen3_5_nothink
+cutoff_len: 6144
+preprocessing_num_workers: 8
+dataloader_num_workers: 3
+overwrite_cache: false
+logging_steps: 10
+save_steps: 150
+save_total_limit: 2
+save_only_model: false   # keep optimizer state so an interrupted run resumes exactly
+plot_loss: true
+overwrite_output_dir: false
+report_to: none
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 32
+learning_rate: 5.0e-4
+num_train_epochs: 4.0
+lr_scheduler_type: cosine
+warmup_steps: 75   # = 10% of 750 steps
+optim: adamw_torch
+bf16: true
+gradient_checkpointing: true
+ddp_timeout: 180000000
+seed: 42
+dataset: toloka_digits
+use_ntl_loss: true   # run with CE_ONLY_NO_COORD_BLOCK=1 (scripts/train.sh): plain CE through the same loss code as the token configs
+ntl_loss_weight: 0.0
+train_only_new_token_embeddings: false
+output_dir: ${OUT_DIR}/tA/lora
